@@ -9,7 +9,7 @@ const Slsk = require("./slsk");
 
 const CLIENT_ID = "REMOVED_SPOTIFY_CLIENT_ID";
 const CLIENT_SECRET = "REMOVED_SPOTIFY_CLIENT_SECRET";
-const SLSK_USERNAME = process.env.USERNAME;
+const SLSK_USER = process.env.USER;
 const SLSK_PW = process.env.PW;
 const REDIRECT_URI = "http://localhost:8888/callback";
 const SCOPE =
@@ -23,7 +23,7 @@ class Server {
     this.userId = null; // Spotify user ID
     this.failedDownloads = []; // Stores song IDs of failed downloads.
 
-    this.slsk = new Slsk(SLSK_USERNAME, SLSK_PW);
+    this.slsk = new Slsk(SLSK_USER, SLSK_PW);
   }
 
   serveExpress() {
