@@ -23,16 +23,16 @@ Before running the server, set the necessary environment variables in the first 
 **Mac**:
 
 ```sh
-$ export USERNAME="example" # Your Soulseek username
-$ export PW="123456" # Your Soulseek password
+$ export SLSK_USER="example" # Your Soulseek username
+$ export SLSK_PW="123456" # Your Soulseek password
 $ export TIMEOUT=45 # Optionally set a custom download timeout (in seconds). Default is 90.
 ```
 
 **Windows Powershell**:
 
 ```sh
-> $env:USERNAME="example"
-> $env:PW="123456"
+> $env:SLSK_USER="example"
+> $env:SLSK_PW="123456"
 $ $env:TIMEOUT=45 # Optionally set a custom download timeout (in seconds). Default is 90.
 ```
 

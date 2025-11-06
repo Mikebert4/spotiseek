@@ -9,8 +9,8 @@ const Slsk = require("./slsk");
 
 const CLIENT_ID = "REMOVED_SPOTIFY_CLIENT_ID";
 const CLIENT_SECRET = "REMOVED_SPOTIFY_CLIENT_SECRET";
-const SLSK_USER = process.env.USERNAME;
-const SLSK_PW = process.env.PW;
+const SLSK_USER = process.env.SLSK_USER;
+const SLSK_PW = process.env.SLSK_PW;
 const REDIRECT_URI = "http://localhost:8888/callback";
 const SCOPE =
   "playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private";
