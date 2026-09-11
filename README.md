@@ -8,10 +8,14 @@ Some songs won't be found (which will be indicated in the terminal), either beca
 
 ### Usage
 
-On first use, install dependencies:
+On first use, install dependencies for both the server and the frontend (you'll need npm to do this):
 
 ```sh
-$ npm install # You'll need npm to do this.
+$ cd server
+$ npm install
+$ cd ../client
+$ npm install
+$ cd ..
 ```
 
 If you want to easily navigate through new songs, clear the contents of your `~/tmp/slsk` directory between each playlist download. On the first use, the server will create this directory for you.
