@@ -16,6 +16,8 @@ $ npm install # You'll need npm to do this.
 
 If you want to easily navigate through new songs, clear the contents of your `~/tmp/slsk` directory between each playlist download. On the first use, the server will create this directory for you.
 
+You'll also need your own Spotify app credentials. Create an app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), add `http://localhost:8888/callback` as a Redirect URI, and note its Client ID and Client Secret.
+
 Two terminal instances are needed in order to start the frontend and the server.
 
 Before running the server, set the necessary environment variables in the first terminal instance:
@@ -23,6 +25,8 @@ Before running the server, set the necessary environment variables in the first 
 **Mac**:
 
 ```sh
+$ export SPOTIFY_CLIENT_ID="abc123" # Your Spotify app's Client ID
+$ export SPOTIFY_CLIENT_SECRET="def456" # Your Spotify app's Client Secret
 $ export SLSK_USER="example" # Your Soulseek username
 $ export SLSK_PW="123456" # Your Soulseek password
 $ export TIMEOUT=45 # Optionally set a custom download timeout (in seconds). Default is 90.
@@ -31,6 +35,8 @@ $ export TIMEOUT=45 # Optionally set a custom download timeout (in seconds). Def
 **Windows Powershell**:
 
 ```sh
+> $env:SPOTIFY_CLIENT_ID="abc123"
+> $env:SPOTIFY_CLIENT_SECRET="def456"
 > $env:SLSK_USER="example"
 > $env:SLSK_PW="123456"
 $ $env:TIMEOUT=45 # Optionally set a custom download timeout (in seconds). Default is 90.

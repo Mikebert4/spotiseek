@@ -7,8 +7,8 @@ const symbols = require("log-symbols");
 const chalk = require("chalk");
 const Slsk = require("./slsk");
 
-const CLIENT_ID = "REMOVED_SPOTIFY_CLIENT_ID";
-const CLIENT_SECRET = "REMOVED_SPOTIFY_CLIENT_SECRET";
+const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID;
+const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET;
 const SLSK_USER = process.env.SLSK_USER;
 const SLSK_PW = process.env.SLSK_PW;
 const REDIRECT_URI = "http://localhost:8888/callback";
@@ -22,6 +22,12 @@ class Server {
     this.access_token = null; // Exchanged for auth code. Needed for API calls.
     this.userId = null; // Spotify user ID
     this.failedDownloads = []; // Stores song IDs of failed downloads.
+
+    if (!CLIENT_ID || !CLIENT_SECRET) {
+      console.log(
+        `Set Spotify client ID and secret first. See the README for further information.`
+      );
+    }
 
     this.slsk = new Slsk(SLSK_USER, SLSK_PW);
   }
