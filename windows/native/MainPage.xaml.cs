@@ -16,6 +16,8 @@ public sealed partial class MainPage : Page
     public event EventHandler? RetryRequested;
     public event EventHandler? SpotifyConnectRequested;
     public event Action<object?, SpotifyPlaylist>? PlaylistSelectionRequested;
+    public event EventHandler? StartDownloadRequested;
+    public event EventHandler? CancelDownloadRequested;
     public System.Collections.ObjectModel.ObservableCollection<SpotifyPlaylistTrack> Tracks { get; } = [];
     private readonly Dictionary<string, ComboBoxItem> _playlistItems = new(StringComparer.Ordinal);
 
@@ -96,6 +98,9 @@ public sealed partial class MainPage : Page
         PlaylistPicker.Items.Clear();
         Tracks.Clear();
         PlaylistTracks.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         var selections = new[]
         {
             new SpotifyPlaylist(SpotifyWebApiClient.LikedSongsId, "Liked Songs", string.Empty, false, 0, IsLikedSongs: true)
@@ -126,6 +131,9 @@ public sealed partial class MainPage : Page
         PlaylistLoadStatus.Text = "Loading the latest tracks for “" + playlist.Name + "”…";
         Tracks.Clear();
         PlaylistTracks.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
     }
 
     public void SetPlaylistTracksLoaded(SpotifyPlaylist playlist, IReadOnlyList<SpotifyPlaylistTrack> tracks)
@@ -135,8 +143,93 @@ public sealed partial class MainPage : Page
         Tracks.Clear();
         foreach (var track in tracks) Tracks.Add(track);
         PlaylistTracks.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+        StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        StartDownloadButton.IsEnabled = false;
+        CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         PlaylistLoadStatus.Text = tracks.Count + " tracks loaded from Spotify.";
     }
+
+    public void SetWorkerPreview(SpotifyWorkerPreview preview)
+    {
+        for (var index = 0; index < Tracks.Count; index++)
+        {
+            var row = preview.Rows.FirstOrDefault(item => item.Id == index.ToString());
+            if (row is null) continue;
+            Tracks[index].Status = row.State;
+            Tracks[index].Percent = row.Percent;
+            Tracks[index].Message = row.Message;
+        }
+        DownloadDestinationText.Text = "Playlist folder: " + preview.Directory;
+        DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+        StartDownloadButton.Content = "Start download";
+        StartDownloadButton.IsEnabled = Tracks.Count > 0;
+        StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+        PlaylistLoadStatus.Text = Tracks.Count + " tracks checked against SpotifySeek's local history.";
+    }
+
+    public void SetDownloadStarted(SpotifyWorkerJobSnapshot job)
+    {
+        PlaylistPicker.IsEnabled = false;
+        ConnectSpotifyButton.IsEnabled = false;
+        StartDownloadButton.IsEnabled = false;
+        StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+        ApplyJobSnapshot(job);
+    }
+
+    public void ApplyJobSnapshot(SpotifyWorkerJobSnapshot job)
+    {
+        for (var index = 0; index < Tracks.Count; index++)
+        {
+            var row = job.Tracks.FirstOrDefault(item => item.Id == index.ToString());
+            if (row is null) continue;
+            Tracks[index].Status = row.State;
+            Tracks[index].Percent = row.Percent;
+            Tracks[index].Message = row.Message;
+        }
+        PlaylistLoadStatus.Text = job.State is "running" or "cancelling"
+            ? $"{job.Processed} of {job.Total} songs processed."
+            : $"Batch {job.State}: {job.Processed} of {job.Total} songs processed.";
+    }
+
+    public void SetDownloadFinished(SpotifyWorkerJobSnapshot job)
+    {
+        PlaylistPicker.IsEnabled = true;
+        ConnectSpotifyButton.IsEnabled = true;
+        ApplyJobSnapshot(job);
+        CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+        StartDownloadButton.IsEnabled = true;
+        StartDownloadButton.Content = "Start again";
+    }
+
+    public void SetDownloadFailure(string detail)
+    {
+        PlaylistPicker.IsEnabled = true;
+        ConnectSpotifyButton.IsEnabled = true;
+        CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        StartDownloadButton.Visibility = Tracks.Count > 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+        StartDownloadButton.IsEnabled = Tracks.Count > 0;
+        PlaylistLoadStatus.Text = detail;
+    }
+
+    public void SetDownloadMonitoringFailure(string detail)
+    {
+        PlaylistLoadStatus.Text = detail;
+        CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+        StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+    }
+
+    public void SetPreviewFailure(string detail)
+    {
+        StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        StartDownloadButton.IsEnabled = false;
+        DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        PlaylistLoadStatus.Text = "Could not check local files: " + detail;
+    }
+
+    public void SetDownloadLocation(string parentFolder) => DownloadDestinationText.Text = "Playlist folder: " + parentFolder;
 
     public void SetPlaylistUnavailable(SpotifyPlaylist playlist)
     {
@@ -214,4 +307,7 @@ public sealed partial class MainPage : Page
         if (PlaylistPicker.SelectedItem is ComboBoxItem { Tag: SpotifyPlaylist playlist })
             PlaylistSelectionRequested?.Invoke(this, playlist);
     }
+
+    private void OnStartDownloadClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args) => StartDownloadRequested?.Invoke(this, EventArgs.Empty);
+    private void OnCancelDownloadClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args) => CancelDownloadRequested?.Invoke(this, EventArgs.Empty);
 }

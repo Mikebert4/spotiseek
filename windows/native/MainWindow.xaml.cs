@@ -23,6 +23,8 @@ public sealed partial class MainWindow : Window
     private readonly CancellationTokenSource _windowLifetime = new();
     private readonly SpotifyPkceTokenClient _spotifyTokenClient = new();
     private readonly SpotifyWebApiClient _spotifyWebApiClient = new();
+    private readonly SpotifyWorkerApiClient _spotifyWorkerApiClient = new();
+    private readonly SpotifyWorkerJobMonitor _spotifyWorkerJobMonitor = new();
     private readonly SpotifyOAuthTokenStore _spotifyTokenStore;
     private readonly SpotifyPlaylistRefreshGate _playlistRefreshGate = new();
     private bool _allowClose;
@@ -35,6 +37,10 @@ public sealed partial class MainWindow : Window
     private SpotifyOAuthToken? _spotifyToken;
     private Task? _spotifyTask;
     private Task? _playlistTask;
+    private Task? _downloadTask;
+    private SpotifyPlaylist? _selectedPlaylist;
+    private IReadOnlyList<SpotifyPlaylistTrack> _selectedTracks = [];
+    private string? _activeDownloadJobId;
     private int _playlistRequestId;
 
     public MainWindow()
@@ -65,6 +71,8 @@ public sealed partial class MainWindow : Window
             loadedPage.RetryRequested += OnRetryRequested;
             loadedPage.SpotifyConnectRequested += OnSpotifyConnectRequested;
             loadedPage.PlaylistSelectionRequested += OnPlaylistSelectionRequested;
+            loadedPage.StartDownloadRequested += OnStartDownloadRequested;
+            loadedPage.CancelDownloadRequested += OnCancelDownloadRequested;
         }
     }
 
@@ -164,7 +172,7 @@ public sealed partial class MainWindow : Window
 
     private void OnSpotifyConnectRequested(object? sender, EventArgs args)
     {
-        if (_spotifyTask is not null || _isClosing) return;
+        if (_spotifyTask is not null || _downloadTask is not null || _isClosing) return;
         if (_spotifyToken is null)
         {
             _spotifyTask = ConnectSpotifyAsync();
@@ -224,7 +232,9 @@ public sealed partial class MainWindow : Window
 
     private void OnPlaylistSelectionRequested(object? sender, SpotifyPlaylist playlist)
     {
-        if (_isClosing || _spotifyTask is not null || !_playlistRefreshGate.CanSelectPlaylist) return;
+        if (_isClosing || _spotifyTask is not null || _downloadTask is not null || !_playlistRefreshGate.CanSelectPlaylist) return;
+        _selectedPlaylist = null;
+        _selectedTracks = [];
         try { _playlistCancellation?.Cancel(); }
         catch (ObjectDisposedException) { }
         _playlistCancellation?.Dispose();
@@ -240,6 +250,8 @@ public sealed partial class MainWindow : Window
         try
         {
             await CancelAndAwaitPlaylistLoadAsync();
+            _selectedPlaylist = null;
+            _selectedTracks = [];
             var token = await GetValidAccessTokenAsync(_windowLifetime.Token);
             var playlists = await _spotifyWebApiClient.GetCurrentUserPlaylistsAsync(token, _windowLifetime.Token);
             if (RootFrame.Content is MainPage currentPage)
@@ -311,7 +323,19 @@ public sealed partial class MainWindow : Window
             var accessToken = await GetValidAccessTokenAsync(cancellationToken);
             var tracks = await _spotifyWebApiClient.GetTracksForSelectionAsync(accessToken, playlist, cancellationToken);
             if (!cancellationToken.IsCancellationRequested && RootFrame.Content is MainPage currentPage)
+            {
+                _selectedPlaylist = playlist;
+                _selectedTracks = tracks;
                 currentPage.SetPlaylistTracksLoaded(playlist, tracks);
+                if (_workerSupervisor.State != WorkerState.Ready)
+                {
+                    currentPage.SetPreviewFailure("The download engine is not ready yet. Wait for it to start, then select this playlist again.");
+                    return;
+                }
+                var preview = await _spotifyWorkerApiClient.PreviewAsync(playlist, tracks, ".mp3", "copy", cancellationToken);
+                if (!cancellationToken.IsCancellationRequested && RootFrame.Content is MainPage previewPage)
+                    previewPage.SetWorkerPreview(preview);
+            }
         }
         catch (SpotifyApiException exception) when (exception.StatusCode == System.Net.HttpStatusCode.Forbidden)
         {
@@ -343,7 +367,67 @@ public sealed partial class MainWindow : Window
         catch (Exception exception)
         {
             if (!cancellationToken.IsCancellationRequested && RootFrame.Content is MainPage currentPage)
-                currentPage.SetSpotifyFailure(exception.Message);
+            {
+                if (_selectedPlaylist?.Id == playlist.Id && _selectedTracks.Count > 0)
+                    currentPage.SetPreviewFailure(exception.Message);
+                else
+                    currentPage.SetSpotifyFailure(exception.Message);
+            }
+        }
+    }
+
+    private void OnStartDownloadRequested(object? sender, EventArgs args)
+    {
+        if (_isClosing || _downloadTask is not null || _selectedPlaylist is null || _selectedTracks.Count == 0) return;
+        _downloadTask = StartAndMonitorDownloadAsync(_selectedPlaylist, _selectedTracks, _windowLifetime.Token);
+    }
+
+    private async Task StartAndMonitorDownloadAsync(SpotifyPlaylist playlist, IReadOnlyList<SpotifyPlaylistTrack> tracks, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var settings = await _spotifyWorkerApiClient.GetSettingsAsync(cancellationToken);
+            var job = await _spotifyWorkerApiClient.StartDownloadAsync(playlist, tracks, ".mp3", settings.ParallelDownloads, "copy", cancellationToken);
+            _activeDownloadJobId = job.Id;
+            if (RootFrame.Content is MainPage page) page.SetDownloadStarted(job);
+            job = await _spotifyWorkerJobMonitor.WaitForCompletionAsync(job,
+                (jobId, token) => _spotifyWorkerApiClient.GetJobAsync(jobId, token),
+                currentJob =>
+                {
+                    if (RootFrame.Content is MainPage currentPage) currentPage.ApplyJobSnapshot(currentJob);
+                },
+                _ =>
+                {
+                    if (RootFrame.Content is MainPage currentPage)
+                        currentPage.SetDownloadMonitoringFailure("Status check temporarily failed; retrying. You can still cancel this batch.");
+                }, cancellationToken);
+            if (RootFrame.Content is MainPage completedPage) completedPage.SetDownloadFinished(job);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            if (!cancellationToken.IsCancellationRequested && RootFrame.Content is MainPage page)
+                page.SetDownloadFailure(exception.Message);
+        }
+        finally
+        {
+            _activeDownloadJobId = null;
+            _downloadTask = null;
+        }
+    }
+
+    private async void OnCancelDownloadRequested(object? sender, EventArgs args)
+    {
+        var jobId = _activeDownloadJobId;
+        if (string.IsNullOrWhiteSpace(jobId)) return;
+        try
+        {
+            await _spotifyWorkerApiClient.CancelAsync(jobId, _windowLifetime.Token);
+        }
+        catch (Exception exception) when (exception is HttpRequestException or OperationCanceledException)
+        {
+            if (!_windowLifetime.IsCancellationRequested && RootFrame.Content is MainPage currentPage)
+                currentPage.SetDownloadMonitoringFailure("The batch could not be cancelled yet: " + exception.Message);
         }
     }
 
@@ -405,6 +489,8 @@ public sealed partial class MainWindow : Window
                 await _spotifyTask;
             if (_playlistTask is not null)
                 await _playlistTask;
+            if (_downloadTask is not null)
+                await _downloadTask;
             _allowClose = true;
             Close();
         }

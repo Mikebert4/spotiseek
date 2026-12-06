@@ -111,10 +111,20 @@
                                             Text="{Binding Artist}"
                                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                             TextTrimming="CharacterEllipsis" />
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="{Binding Status}" FontWeight="SemiBold" />
+                                            <ProgressBar Width="160" Height="8" Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}" />
+                                            <TextBlock Text="{Binding Message}" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
                                     </StackPanel>
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
+                        <TextBlock x:Name="DownloadDestinationText" TextWrapping="Wrap" Visibility="Collapsed" />
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button x:Name="StartDownloadButton" Content="Start download" IsEnabled="False" Visibility="Collapsed" Click="OnStartDownloadClick" />
+                            <Button x:Name="CancelDownloadButton" Content="Cancel download" Visibility="Collapsed" Click="OnCancelDownloadClick" />
+                        </StackPanel>
                     </StackPanel>
                 </Border>
             </StackPanel>

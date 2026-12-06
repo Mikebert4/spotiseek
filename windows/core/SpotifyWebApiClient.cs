@@ -1,17 +1,28 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 
 namespace SpotifySeek.Native.Core;
 
 public sealed record SpotifyPlaylist(string Id, string Name, string OwnerId, bool IsCollaborative, int ItemCount, bool IsLikedSongs = false);
-public sealed class SpotifyPlaylistTrack(string uri, string artist, string title, string album, int durationMs)
+public sealed class SpotifyPlaylistTrack(string uri, string artist, string title, string album, int durationMs) : INotifyPropertyChanged
 {
+    private string _status = "Ready";
+    private int? _percent;
+    private string _message = string.Empty;
+    public event PropertyChangedEventHandler? PropertyChanged;
     public string Uri { get; set; } = uri;
     public string Artist { get; set; } = artist;
     public string Title { get; set; } = title;
     public string Album { get; set; } = album;
     public int DurationMs { get; set; } = durationMs;
+    public string[] Artists { get; set; } = artist.Split(", ", StringSplitOptions.RemoveEmptyEntries);
+    public string Status { get => _status; set { if (_status != value) { _status = value; OnPropertyChanged(); } } }
+    public int? Percent { get => _percent; set { if (_percent != value) { _percent = value; OnPropertyChanged(); } } }
+    public string Message { get => _message; set { if (_message != value) { _message = value; OnPropertyChanged(); } } }
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null) => PropertyChanged?.Invoke(this, new(propertyName));
 }
 
 public sealed class SpotifyApiException(string message, HttpStatusCode statusCode) : HttpRequestException(message, null, statusCode);
@@ -145,6 +156,7 @@ public sealed class SpotifyWebApiClient(HttpClient? httpClient = null)
         var duration = track.TryGetProperty("duration_ms", out var durationNode) &&
             durationNode.ValueKind == JsonValueKind.Number && durationNode.TryGetInt32(out var value) && value > 0 ? value : 0;
         mapped = new(uri, string.Join(", ", artists), title, album, duration);
+        mapped.Artists = artists;
         return true;
     }
 
