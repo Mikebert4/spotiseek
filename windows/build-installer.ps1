@@ -95,6 +95,11 @@ try {
     if (Test-Path -LiteralPath (Join-Path $publishDirectory 'worker\runtime\test')) {
         throw 'The packaged worker runtime unexpectedly contains the development test suite.'
     }
+    foreach ($legacyEntry in @('client', 'server', 'SpotifySeek.exe', 'SpotifySeek.ps1', 'worker\runtime\public')) {
+        if (Test-Path -LiteralPath (Join-Path $publishDirectory $legacyEntry)) {
+            throw "The native publish directory contains a legacy entry: $legacyEntry"
+        }
+    }
 
     $script = Join-Path $PSScriptRoot 'installer\SpotifySeek.iss'
     $outputDirectory = Join-Path $PSScriptRoot 'artifacts\installer'

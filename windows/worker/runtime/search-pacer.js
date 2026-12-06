@@ -1,9 +1,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
+const { stateFile } = require('./state-paths');
 const crypto = require('node:crypto');
 
-const policyFile = path.join(os.homedir(), 'AppData', 'Local', 'SpotifySeek', 'search-policy.json');
+const policyFile = stateFile('search-policy.json');
 class SearchPacer {
   constructor({ intervalMs = 8000, filename = null, now = Date.now } = {}) {
     this.intervalMs = intervalMs; this.filename = filename; this.now = now;

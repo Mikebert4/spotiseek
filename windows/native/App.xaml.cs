@@ -25,7 +25,7 @@ public sealed partial class App : Application
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             Environment.GetCommandLineArgs().Skip(1).ToArray());
         SmokeTestWithoutBackend = Environment.GetCommandLineArgs().Skip(1)
-            .Any(argument => argument is "--smoke-test-no-backend" or "--smoke-test-reviews");
+            .Any(argument => argument is "--smoke-test-no-backend" or "--smoke-test-reviews" or "--smoke-test-supervised-worker");
     }
 
     public SpotifyWorkerPipeSession BeginWorkerPipeSession()

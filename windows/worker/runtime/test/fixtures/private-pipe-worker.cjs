@@ -1,23 +1,29 @@
 // Child process for the cross-runtime .NET integration test. It never uses real services.
+const fs = require('node:fs');
 const path = require('node:path');
 const Server = require('../../server');
-const { DownloadHistory } = require('../../download-history');
 const { DownloadSettings } = require('../../download-settings');
-const { SkippedSongs } = require('../../skipped-songs');
-const { MatchMemory } = require('../../match-memory');
 const { readWorkerPipeSession } = require('../../worker-pipe');
+const { resolveStateRoot } = require('../../state-paths');
 const { attachShutdownControl } = require('../../supervised-control');
+const { SoulseekWorkerClient } = require('../../soulseek-worker-client');
 
-const fixtureRoot = process.env.SPOTIFYSEEK_PIPE_FIXTURE_ROOT;
-if (!fixtureRoot || !path.isAbsolute(fixtureRoot)) throw new Error('Missing synthetic data directory.');
-const settings = new DownloadSettings(path.join(fixtureRoot, 'settings.json'));
+if (!process.env.SPOTIFYSEEK_DATA_ROOT) throw new Error('Missing synthetic data directory.');
+const fixtureRoot = resolveStateRoot();
+const settings = new DownloadSettings();
 settings.update({ parentFolder: fixtureRoot, parallelDownloads: 7 });
+const holdTransfer = process.argv.includes('--hold-transfer');
 const server = new Server({
   downloadSettings: settings,
-  downloadHistory: new DownloadHistory(path.join(fixtureRoot, 'history.json')),
-  skippedSongs: new SkippedSongs(path.join(fixtureRoot, 'skips.json')),
-  matchMemory: new MatchMemory(path.join(fixtureRoot, 'matches.json')),
-  soulseekClient: { close: async () => {} }
+  soulseekClient: holdTransfer
+    ? new SoulseekWorkerClient('fixture', 'fixture', { workerFile: path.join(__dirname, 'fake-song-worker.cjs') })
+    : { close: async () => {} }
 });
+if (holdTransfer) fs.writeFileSync(path.join(fixtureRoot, 'fixture-worker.pid'), String(process.pid));
 server.serveExpress(undefined, readWorkerPipeSession(process.env));
-attachShutdownControl(process.stdin, server);
+attachShutdownControl(process.stdin, {
+  async shutdown() {
+    await server.shutdown();
+    if (holdTransfer) fs.writeFileSync(path.join(fixtureRoot, 'fixture-shutdown.txt'), server.status.jobs[0]?.state ?? 'no job');
+  }
+});

@@ -1,10 +1,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
+const { stateFile } = require('./state-paths');
 const crypto = require('node:crypto');
 
 class SkippedSongs {
-  constructor(filename = path.join(os.homedir(), 'AppData', 'Local', 'SpotifySeek', 'skipped-songs.json')) {
+  constructor(filename = stateFile('skipped-songs.json')) {
     this.filename = filename;
     this.data = { version: 1, revision: 0, tracks: [] };
     if (fs.existsSync(filename)) {

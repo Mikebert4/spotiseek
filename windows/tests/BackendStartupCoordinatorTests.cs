@@ -64,7 +64,7 @@ public sealed class BackendStartupCoordinatorTests
         };
         try
         {
-            await coordinator.StartWithCredentialsAsync(Path.Combine(root, "node.exe"), root, credentials, new SpotifyWorkerPipeSession());
+            await coordinator.StartWithCredentialsAsync(Path.Combine(root, "node.exe"), root, credentials, new SpotifyWorkerPipeSession(), root);
             Assert.AreEqual(1, factory.StartCalls);
             Assert.AreEqual("dummy-client-secret", factory.LastSpec!.Environment["SPOTIFY_CLIENT_SECRET"]);
             await supervisor.StopAsync();

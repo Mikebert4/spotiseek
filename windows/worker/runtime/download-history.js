@@ -1,6 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
+const { stateFile } = require("./state-paths");
 const crypto = require("crypto");
 const { safePathPart } = require("./download-paths");
 
@@ -29,7 +29,7 @@ function sameFileContents(first, second) {
 }
 
 class DownloadHistory {
-  constructor(filename = path.join(os.homedir(), "AppData", "Local", "SpotifySeek", "download-history.json")) {
+  constructor(filename = stateFile("download-history.json")) {
     this.filename = filename;
     this.pending = new Map();
     this.data = { version: 1, tracks: {} };

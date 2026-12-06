@@ -1,7 +1,6 @@
 using System.IO.Pipes;
 using System.Diagnostics;
 using System.Net;
-using System.Net.Http.Json;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -34,7 +33,7 @@ public sealed class SpotifyWorkerPipeSessionTests
         start.ArgumentList.Add(entryPoint);
         foreach (var name in new[] { "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SLSK_USER", "SLSK_PW", "NODE_OPTIONS" })
             start.Environment.Remove(name);
-        start.Environment["SPOTIFYSEEK_PIPE_FIXTURE_ROOT"] = root.FullName;
+        start.Environment["SPOTIFYSEEK_DATA_ROOT"] = root.FullName;
         session.ConfigureChild(start.Environment, new List<string>());
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         using var client = session.CreateClient();
@@ -57,10 +56,9 @@ public sealed class SpotifyWorkerPipeSessionTests
             using (var invalidJson = new StringContent("{", Encoding.UTF8, "application/json"))
             using (var response = await client.PutAsync(new Uri(SpotifyWorkerApiClient.WorkerRoot, "settings"), invalidJson, deadline.Token))
                 Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
-            using (var request = new HttpRequestMessage(HttpMethod.Put, new Uri(SpotifyWorkerApiClient.WorkerRoot, "settings")))
+            using (var request = new HttpRequestMessage(HttpMethod.Get, new Uri(SpotifyWorkerApiClient.WorkerRoot, "settings")))
             {
                 request.Headers.Add(SpotifyWorkerPipeSession.KeyHeader, "invalid");
-                request.Content = JsonContent.Create(new { parallelDownloads = 12 });
                 using var response = await client.SendAsync(request, deadline.Token);
                 Assert.AreEqual(HttpStatusCode.Forbidden, response.StatusCode);
             }
@@ -70,7 +68,8 @@ public sealed class SpotifyWorkerPipeSessionTests
             var saved = await api.SetSkippedAsync(new SpotifyPlaylistTrack("spotify:track:fixture", "Fixture", "Track", "", 180000),
                 true, deadline.Token);
             Assert.AreEqual("spotify:track:fixture", saved.Tracks.Single().Uri);
-            Assert.IsTrue(File.Exists(Path.Combine(root.FullName, "skips.json")));
+            Assert.IsTrue(File.Exists(Path.Combine(root.FullName, SpotifySeekDataPaths.SkippedSongsName)));
+            Assert.IsTrue(File.Exists(Path.Combine(root.FullName, SpotifySeekDataPaths.DownloadSettingsName)));
 
             await child.StandardInput.WriteLineAsync("shutdown");
             await child.StandardInput.FlushAsync(deadline.Token);

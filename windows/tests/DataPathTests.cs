@@ -43,4 +43,26 @@ public sealed class DataPathTests
     {
         Assert.ThrowsExactly<ArgumentException>(() => SpotifySeekDataPaths.FromArguments(@"C:\Local", ["--data-directory", @"C:\One", "--data-directory", @"C:\Two"]));
     }
+
+    [TestMethod]
+    public void ADataFolderLeaseBlocksASecondOwnerAndCanBeReopenedAfterClose()
+    {
+        var root = Directory.CreateTempSubdirectory("spotifyseek-lease-");
+        try
+        {
+            var paths = SpotifySeekDataPaths.FromArguments(root.FullName, ["--data-directory", root.FullName]);
+            using (paths.AcquireWorkerLease())
+            {
+                var error = Assert.ThrowsExactly<IOException>(() => paths.AcquireWorkerLease());
+                StringAssert.Contains(error.Message, "Another SpotifySeek window");
+            }
+            using var reopened = paths.AcquireWorkerLease();
+            Assert.IsTrue(reopened.CanWrite);
+        }
+        finally
+        {
+            File.Delete(Path.Combine(root.FullName, "native-worker.lock"));
+            root.Delete();
+        }
+    }
 }

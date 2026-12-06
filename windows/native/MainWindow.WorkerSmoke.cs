@@ -1,0 +1,63 @@
+#if DEBUG
+using SpotifySeek.Native.Core;
+
+namespace SpotifySeek_Native;
+
+public sealed partial class MainWindow
+{
+    private async Task RunSupervisedWorkerSmokeAsync()
+    {
+        await Task.Yield();
+        var page = (MainPage)RootFrame.Content;
+        var cancellationToken = _windowLifetime.Token;
+        try
+        {
+            var runtimeArgument = Environment.GetCommandLineArgs().Single(arg => arg.StartsWith("--fixture-worker=", StringComparison.Ordinal));
+            var runtime = runtimeArgument["--fixture-worker=".Length..];
+            if (!Path.IsPathFullyQualified(runtime) || !File.Exists(Path.Combine(runtime, "test", "fixtures", "private-pipe-worker.cjs")) ||
+                !File.Exists(Path.Combine(_dataPaths.Root, "fixture-data.txt")))
+                throw new InvalidOperationException("The worker smoke test requires an explicit runtime checkout and synthetic data folder.");
+            _workerDataLease = _dataPaths.AcquireWorkerLease();
+            var resolved = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory, allowPathFallback: true);
+            var app = (App)Microsoft.UI.Xaml.Application.Current;
+            var pipe = app.BeginWorkerPipeSession();
+            _spotifyWorkerApiClient = new SpotifyWorkerApiClient(app.WorkerHttpClient);
+            var dummyCredentials = new Dictionary<string, string?>
+            {
+                ["SPOTIFY_CLIENT_ID"] = "fixture Spotify client",
+                ["SPOTIFY_CLIENT_SECRET"] = "fixture Spotify secret",
+                ["SLSK_USER"] = "fixture user",
+                ["SLSK_PW"] = "fixture password"
+            };
+            var environment = new Dictionary<string, string?>
+            {
+                ["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot"),
+                ["TEMP"] = Path.GetTempPath(),
+                ["TMP"] = Path.GetTempPath()
+            };
+            var spec = NodeBackendLaunchSpecFactory.Create(resolved.NodeExecutable, runtime,
+                dummyCredentials, environment, pipe, _dataPaths.Root) with
+            {
+                Arguments = new[] { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer" }
+            };
+            await _workerSupervisor.StartAsync(spec, cancellationToken);
+            var playlist = new SpotifyPlaylist("fixture", "Fixture playlist", "", false, 2);
+            var tracks = new[]
+            {
+                new SpotifyPlaylistTrack("spotify:track:complete", "Complete", "Song", "", 180000),
+                new SpotifyPlaylistTrack("spotify:track:hold", "Hold", "Song", "", 180000)
+            };
+            page.SetPlaylistTracksLoaded(playlist, tracks);
+            _selectedPlaylist = playlist;
+            _selectedTracks = tracks;
+            _downloadTask = StartAndMonitorDownloadAsync(playlist, tracks, new(".mp3", "copy", 1), cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            page.SetWorkerFailure(exception.Message);
+        }
+        finally { _startupTask = null; }
+    }
+}
+#endif

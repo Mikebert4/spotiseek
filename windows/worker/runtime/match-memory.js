@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
+const { stateFile } = require('./state-paths');
 const crypto = require('node:crypto');
 const { sourceKey, signature } = require('./track-match');
 const digest = filename => new Promise((resolve, reject) => {
@@ -9,7 +9,7 @@ const digest = filename => new Promise((resolve, reject) => {
 });
 
 class MatchMemory {
-  constructor(filename = path.join(os.homedir(), 'AppData', 'Local', 'SpotifySeek', 'track-matches.json')) {
+  constructor(filename = stateFile('track-matches.json')) {
     this.filename = filename;
     this.data = fs.existsSync(filename) ? JSON.parse(fs.readFileSync(filename, 'utf8')) : { version: 1, tracks: {}, reviews: [] };
     if (this.data.version !== 1 || !this.data.tracks || !Array.isArray(this.data.reviews)) throw new Error('Saved track reviews are unreadable. Keep the file for recovery.');

@@ -1,12 +1,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
+const { stateFile } = require('./state-paths');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { musicDirectory } = require('./download-paths');
 
 class DownloadSettings {
-  constructor(filename = path.join(os.homedir(), 'AppData', 'Local', 'SpotifySeek', 'download-settings.json')) {
+  constructor(filename = stateFile('download-settings.json')) {
     this.filename = filename;
     this.data = { version: 1, revision: 0, parentFolder: musicDirectory, parallelDownloads: 10 };
     if (fs.existsSync(filename)) {

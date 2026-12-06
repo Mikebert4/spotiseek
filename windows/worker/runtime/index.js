@@ -3,10 +3,12 @@ const path = require("path");
 const fs = require("fs");
 const { ServerStatus } = require("./server-status");
 const { readWorkerPipeSession } = require("./worker-pipe");
-const supervised = process.env.SPOTIFYSEEK_SUPERVISED === "1";
-const pipeSession = supervised ? readWorkerPipeSession(process.env) : null;
+const { resolveStateRoot } = require("./state-paths");
+if (process.env.SPOTIFYSEEK_SUPERVISED !== "1") throw new Error("Start SpotifySeek from the native Windows app.");
+const pipeSession = readWorkerPipeSession(process.env);
+resolveStateRoot();
 const status = new ServerStatus();
-if (pipeSession) status.addSecret(process.env.SPOTIFYSEEK_PIPE_KEY);
+status.addSecret(process.env.SPOTIFYSEEK_PIPE_KEY);
 status.captureConsole();
 const Server = require("./server");
 const { attachShutdownControl } = require("./supervised-control");
@@ -20,4 +22,4 @@ try {
 
 let server = new Server({ status });
 server.serveExpress(undefined, pipeSession);
-if (supervised) attachShutdownControl(process.stdin, server);
+attachShutdownControl(process.stdin, server);

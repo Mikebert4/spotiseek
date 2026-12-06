@@ -28,6 +28,21 @@ public sealed class SpotifySeekDataPaths
     public string SpotifyToken => Path.Combine(Root, SpotifyTokenName);
     public string NativePreferences => Path.Combine(Root, NativePreferencesName);
 
+    /// <summary>Lets only one native window own the mutable worker state in this directory.</summary>
+    public FileStream AcquireWorkerLease()
+    {
+        Directory.CreateDirectory(Root);
+        try
+        {
+            return new FileStream(Path.Combine(Root, "native-worker.lock"), FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException exception) when ((exception.HResult & 0xffff) == 32)
+        {
+            throw new IOException("Another SpotifySeek window is using this data folder. Close it before trying again.", exception);
+        }
+    }
+
     public static SpotifySeekDataPaths FromArguments(string localAppData, IReadOnlyList<string>? arguments = null)
     {
         if (string.IsNullOrWhiteSpace(localAppData) || !Path.IsPathFullyQualified(localAppData))

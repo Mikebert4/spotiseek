@@ -14,7 +14,8 @@ public static class NodeBackendLaunchSpecFactory
         string serverDirectory,
         IReadOnlyDictionary<string, string?> credentials,
         IReadOnlyDictionary<string, string?> hostEnvironment,
-        SpotifyWorkerPipeSession pipeSession)
+        SpotifyWorkerPipeSession pipeSession,
+        string dataDirectory)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(hostEnvironment);
@@ -23,6 +24,8 @@ public static class NodeBackendLaunchSpecFactory
             throw new ArgumentException("Node must be specified using its full executable path.", nameof(nodeExecutable));
         if (string.IsNullOrWhiteSpace(serverDirectory) || !Path.IsPathFullyQualified(serverDirectory))
             throw new ArgumentException("The backend directory must be an absolute path.", nameof(serverDirectory));
+        if (string.IsNullOrWhiteSpace(dataDirectory) || !Path.IsPathFullyQualified(dataDirectory))
+            throw new ArgumentException("The worker data directory must be an absolute path.", nameof(dataDirectory));
 
         var root = Path.GetFullPath(serverDirectory);
         if (!File.Exists(Path.Combine(root, "index.js")))
@@ -41,6 +44,7 @@ public static class NodeBackendLaunchSpecFactory
             secretValues.Add(value);
         }
         environment["SPOTIFYSEEK_SUPERVISED"] = "1";
+        environment["SPOTIFYSEEK_DATA_ROOT"] = Path.GetFullPath(dataDirectory);
         pipeSession.ConfigureChild(environment, secretValues);
 
         return new WorkerProcessSpec

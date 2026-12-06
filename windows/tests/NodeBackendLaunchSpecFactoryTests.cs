@@ -21,13 +21,14 @@ public sealed class NodeBackendLaunchSpecFactoryTests
                 {
                     ["SystemRoot"] = "C:\\Windows", ["PATH"] = "C:\\Windows\\System32",
                     ["UNRELATED_SECRET"] = "must-not-be-inherited"
-                }, pipe);
+                }, pipe, root);
 
             Assert.AreEqual(Path.GetFullPath(root), spec.WorkingDirectory);
             CollectionAssert.AreEqual(new[] { "index.js" }, spec.Arguments.ToArray());
             Assert.AreEqual(new Uri("http://127.0.0.1:8888/status"), spec.ReadinessUri);
             Assert.AreEqual("1", spec.Environment["SPOTIFYSEEK_SUPERVISED"]);
             Assert.AreEqual(pipe.Name, spec.Environment[SpotifyWorkerPipeSession.NameVariable]);
+            Assert.AreEqual(Path.GetFullPath(root), spec.Environment["SPOTIFYSEEK_DATA_ROOT"]);
             var pipeKey = spec.Environment[SpotifyWorkerPipeSession.KeyVariable]!;
             Assert.IsTrue(spec.SensitiveValues.Contains(pipeKey));
             Assert.IsFalse(spec.Arguments.Any(argument => argument.Contains(pipeKey, StringComparison.Ordinal)));
@@ -54,7 +55,7 @@ public sealed class NodeBackendLaunchSpecFactoryTests
             var credentials = Credentials().ToDictionary(pair => pair.Key, pair => pair.Value);
             credentials.Remove("SLSK_PW");
             Assert.ThrowsExactly<ArgumentException>(() => NodeBackendLaunchSpecFactory.Create(
-                Path.Combine(root, "node.exe"), root, credentials, new Dictionary<string, string?>(), new SpotifyWorkerPipeSession()));
+                Path.Combine(root, "node.exe"), root, credentials, new Dictionary<string, string?>(), new SpotifyWorkerPipeSession(), root));
         }
         finally { Directory.Delete(root, recursive: true); }
     }

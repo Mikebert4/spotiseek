@@ -31,6 +31,7 @@ public sealed partial class MainWindow : Window
     private readonly SpotifyPlaylistRefreshGate _playlistRefreshGate = new();
     private bool _allowClose;
     private bool _isClosing;
+    private FileStream? _workerDataLease;
     private Task? _shutdownTask;
     private Task? _startupTask;
     private CancellationTokenSource? _startupCancellation;
@@ -108,6 +109,11 @@ public sealed partial class MainWindow : Window
     private void OnRootFrameLoaded(object sender, RoutedEventArgs args)
     {
 #if DEBUG
+        if (Environment.GetCommandLineArgs().Contains("--smoke-test-supervised-worker", StringComparer.Ordinal))
+        {
+            _startupTask ??= RunSupervisedWorkerSmokeAsync();
+            return;
+        }
         if (_reviewSmokeActive)
         {
             if (RootFrame.Content is MainPage reviewPage) InitialiseReviewSmoke(reviewPage);
@@ -122,7 +128,10 @@ public sealed partial class MainWindow : Window
         QueueWorkerStartup();
     }
 
-    private void OnRetryRequested(object? sender, EventArgs args) => QueueWorkerStartup();
+    private void OnRetryRequested(object? sender, EventArgs args)
+    {
+        if (!((App)Application.Current).SmokeTestWithoutBackend) QueueWorkerStartup();
+    }
 
     private void QueueWorkerStartup()
     {
@@ -146,6 +155,8 @@ public sealed partial class MainWindow : Window
             var runtime = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory);
 #endif
             var app = (App)Application.Current;
+            cancellationToken.ThrowIfCancellationRequested();
+            _workerDataLease ??= _dataPaths.AcquireWorkerLease();
             var credentials = await app.CredentialReader.ReadAsync(_dataPaths.EncryptedCredentials, cancellationToken);
             _spotifyClientId = credentials["SPOTIFY_CLIENT_ID"];
             var tokenCacheUnreadable = false;
@@ -178,7 +189,7 @@ public sealed partial class MainWindow : Window
             var pipeSession = app.BeginWorkerPipeSession();
             _spotifyWorkerApiClient = new SpotifyWorkerApiClient(app.WorkerHttpClient);
             await _backendStartupCoordinator.StartWithCredentialsAsync(runtime.NodeExecutable, runtime.WorkerDirectory,
-                credentials, pipeSession, cancellationToken);
+                credentials, pipeSession, _dataPaths.Root, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -992,6 +1003,8 @@ public sealed partial class MainWindow : Window
                 await _playlistTask;
             if (_downloadTask is not null)
                 await _downloadTask;
+            if (_optionsSaveTask is not null)
+                await _optionsSaveTask;
             while (_followupTasks.Count > 0)
                 await Task.WhenAll(_followupTasks.ToArray());
             _allowClose = true;
@@ -1007,6 +1020,7 @@ public sealed partial class MainWindow : Window
             if (_allowClose)
             {
                 _playlistCancellation?.Dispose();
+                _workerDataLease?.Dispose();
                 ((App)Application.Current).WorkerHttpClient.Dispose();
                 _windowLifetime.Dispose();
             }
