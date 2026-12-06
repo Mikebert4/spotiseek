@@ -11,6 +11,10 @@
 - Ship a conventional x64 installer with Start Menu entry, optional desktop shortcut, Add/Remove Programs uninstall, and no removal of user music or settings. Keep the publish layout suitable for a future portable distribution.
 - Do not rename, move, overwrite, or delete completed music files during migration.
 
+## Current working objective (2026-12-06)
+
+Deliver a native WinUI 3 x64 SpotifySeek app with the agreed clean shutdown, data preservation and installer behaviour. Port the app's decision logic into C# as a priority: query planning, match confidence, per-track and batch coordination, review/skip flows, progress and cancellation. Keep the Node snapshot minimal as a reference and temporary I/O adapter for Spotify/Soulseek operations only while native integrations are completed; do not preserve duplicate decision logic in Node after parity. Move in tested vertical slices, reviewing changed code once per slice and running focused tests on each change plus full regression checks at stage gates.
+
 ## Staged plan and acceptance gates
 
 Each stage starts with a short challenge review: expected benefit, strongest counterargument, data/process risks and a test that could disprove the approach. Record the outcome below before moving to the next stage.
@@ -26,7 +30,7 @@ Each stage starts with a short challenge review: expected benefit, strongest cou
 | 7. Private IPC | Replace loopback HTTP with a Windows named-pipe protocol. | Protocol tests cover framing, malformed input, cancellation, backpressure, authorization and worker disconnect. |
 | 8. Remove old UI launch path | Stop using React and the visible PowerShell launcher after parity is demonstrated. | End-to-end test proves the native window owns all services and red-X shutdown leaves none; source scan confirms no WebView-based UI. |
 | 9. Release hardening | Build the x64 installer and test upgrades, uninstall, crash recovery and long batches. | Installer tests verify shortcuts, ARP entry, clean removal, preserved AppData/music and x64-only output. |
-| 10. Optional backend merge | Consider porting Node logic into C# only after native parity. | Separate design review and behavioural parity suite; do not combine with the UI migration. |
+| 10. Optional transport consolidation | Replace remaining Node I/O adapters with native implementations when the chosen Soulseek/Spotify libraries and licence path are settled. | Separate dependency/licence review, transport contract tests and end-to-end parity; keep this distinct from porting C# decision logic in Stages 5 and 6. |
 
 ## Stage 1 baseline (2026-12-06)
 
