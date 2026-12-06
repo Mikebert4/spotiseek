@@ -50,19 +50,73 @@
                             IsOpen="True"
                             IsClosable="False"
                             Severity="Informational"
-                            Title="SpotifySeek is ready to continue"
-                            Message="The native window is in place. Spotify login and the existing download engine are being connected in the next migration stage." />
+                            Title="Starting SpotifySeek"
+                            Message="Starting the supervised download engine." />
+                        <Button
+                            x:Name="RetryWorkerButton"
+                            AutomationProperties.Name="Retry starting the SpotifySeek engine"
+                            Content="Retry engine startup"
+                            Visibility="Collapsed"
+                            Click="OnRetryWorkerClick" />
                         <TextBlock
-                            AutomationProperties.AutomationId="ShellReadyStatus"
-                            Text="Native SpotifySeek shell ready"
+                            x:Name="WorkerStateText"
+                            AutomationProperties.AutomationId="WorkerStateStatus"
+                            Text="Download engine: starting"
                             FontWeight="SemiBold" />
                     </StackPanel>
                 </Border>
 
-                <StackPanel Spacing="8">
-                    <TextBlock Text="What this app will bring together" Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <TextBlock Text="Spotify playlists, track search, download progress and review tools in one Windows window." TextWrapping="Wrap" />
-                </StackPanel>
+                <Border
+                    Padding="24"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12">
+                    <StackPanel Spacing="14">
+                        <TextBlock Text="Spotify library" Style="{StaticResource SubtitleTextBlockStyle}" FontWeight="SemiBold" />
+                        <TextBlock
+                            x:Name="SpotifyAccountStatus"
+                            AutomationProperties.AutomationId="SpotifyAccountStatus"
+                            Text="Connect your Spotify account to load playlists."
+                            TextWrapping="Wrap" />
+                        <Button
+                            x:Name="ConnectSpotifyButton"
+                            AutomationProperties.Name="Connect to Spotify"
+                            Content="Connect to Spotify"
+                            IsEnabled="False"
+                            HorizontalAlignment="Left"
+                            Click="OnConnectSpotifyClick" />
+                        <ComboBox
+                            x:Name="PlaylistPicker"
+                            AutomationProperties.Name="Spotify playlists"
+                            Header="Choose a playlist"
+                            PlaceholderText="Connect to load playlists"
+                            Visibility="Collapsed"
+                            SelectionChanged="OnPlaylistSelectionChanged" />
+                        <TextBlock
+                            x:Name="PlaylistLoadStatus"
+                            AutomationProperties.AutomationId="PlaylistLoadStatus"
+                            TextWrapping="Wrap" />
+                        <ListView
+                            x:Name="PlaylistTracks"
+                            AutomationProperties.Name="Selected playlist tracks"
+                            ItemsSource="{x:Bind Tracks, Mode=OneWay}"
+                            MaxHeight="420"
+                            Visibility="Collapsed">
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Padding="8,5" Spacing="2">
+                                        <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock
+                                            Text="{Binding Artist}"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </ScrollViewer>
     </Grid>

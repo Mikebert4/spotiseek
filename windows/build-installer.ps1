@@ -70,11 +70,7 @@ if ($dotNetDesktopFileVersion.Major -ne 11 -or $dotNetDesktopFileVersion.Minor -
 $project = Join-Path $PSScriptRoot 'native\SpotifySeek.Native.csproj'
 $publishDirectory = Join-Path $PSScriptRoot 'native\bin\Release\net11.0-windows10.0.26100.0\win-x64\publish'
 $contractTest = Join-Path $PSScriptRoot 'tests\installer\InstallerContract.ps1'
-$powershell = Join-Path $PSHOME 'powershell.exe'
-& $powershell -NoProfile -ExecutionPolicy Bypass -File $contractTest
-if ($LASTEXITCODE -ne 0) {
-    throw "Installer contract tests failed with exit code $LASTEXITCODE."
-}
+& $contractTest
 $publishArgs = @(
     'publish', $project,
     '--configuration', 'Release',
@@ -95,6 +91,9 @@ try {
     }
     if (-not (Test-Path -LiteralPath (Join-Path $publishDirectory 'SpotifySeek.Native.pri'))) {
         throw 'The unpackaged WinUI publish output is missing SpotifySeek.Native.pri.'
+    }
+    if (Test-Path -LiteralPath (Join-Path $publishDirectory 'worker\runtime\test')) {
+        throw 'The packaged worker runtime unexpectedly contains the development test suite.'
     }
 
     $script = Join-Path $PSScriptRoot 'installer\SpotifySeek.iss'

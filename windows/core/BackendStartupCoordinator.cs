@@ -13,9 +13,24 @@ public sealed class BackendStartupCoordinator(
 
     public async Task StartAsync(string nodeExecutable, string serverDirectory, string encryptedSettingsPath, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(supervisor);
         ArgumentNullException.ThrowIfNull(credentialReader);
         var credentials = await credentialReader.ReadAsync(encryptedSettingsPath, cancellationToken).ConfigureAwait(false);
+        await StartWithCredentialsAsync(nodeExecutable, serverDirectory, credentials, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task StartWithCredentialsAsync(
+        string nodeExecutable,
+        string serverDirectory,
+        IReadOnlyDictionary<string, string> credentials,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(supervisor);
+        ArgumentNullException.ThrowIfNull(credentials);
+        // An unexpected exit leaves the dead process owned until it is explicitly
+        // disposed. Clear that ownership before a user-triggered retry.
+        if (supervisor.State == WorkerState.Exited)
+            await supervisor.StopAsync(cancellationToken).ConfigureAwait(false);
+
         var hostEnvironment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in HostEnvironmentNames)
         {

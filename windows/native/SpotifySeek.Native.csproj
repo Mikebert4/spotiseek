@@ -24,6 +24,31 @@
     <Content Include="Assets\SpotifySeekLogo.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <Target Name="PrepareSpotifySeekWorkerRuntime" BeforeTargets="AssignTargetPaths">
+    <Exec Command="npm ci --omit=dev" WorkingDirectory="$(MSBuildProjectDirectory)\..\worker\runtime" Condition="!Exists('$(MSBuildProjectDirectory)\..\worker\runtime\node_modules\express\package.json')" />
+    <Error Condition="!Exists('$(MSBuildProjectDirectory)\..\worker\runtime\node_modules\express\package.json') Or !Exists('$(MSBuildProjectDirectory)\..\worker\runtime\node_modules\slsk-client\package.json')" Text="SpotifySeek worker dependencies are missing. Restore the locked Node packages before building the native app." />
+  </Target>
+
+  <!-- Copy the worker after the SDK has computed publish files. This avoids
+       duplicate publish paths from npm's Windows .bin shims and link targets. -->
+  <Target Name="CopySpotifySeekWorkerToBuildOutput" AfterTargets="Build">
+    <ItemGroup>
+      <_SpotifySeekWorkerFile Include="..\worker\runtime\**\*" Exclude="..\worker\runtime\test\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_SpotifySeekWorkerFile)"
+          DestinationFiles="@(_SpotifySeekWorkerFile->'$(OutDir)worker\runtime\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopySpotifySeekWorkerToPublishOutput" AfterTargets="Publish">
+    <ItemGroup>
+      <_SpotifySeekPublishWorkerFile Include="..\worker\runtime\**\*" Exclude="..\worker\runtime\test\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_SpotifySeekPublishWorkerFile)"
+          DestinationFiles="@(_SpotifySeekPublishWorkerFile->'$(PublishDir)worker\runtime\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.3231" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.0" />

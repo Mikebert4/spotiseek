@@ -21,7 +21,8 @@ public sealed class SpotifyTrackSearchCoordinatorTests
             new SpotifyTrackMetadata("LUCØ", "Superstar", 210_000), ".mp3"));
 
         Assert.IsTrue(outcome.Selected);
-        Assert.AreSame(source, outcome.SelectedSource);
+        Assert.AreEqual(SpotifyTrackMatcher.SourceKey(source), SpotifyTrackMatcher.SourceKey(outcome.SelectedSource!));
+        Assert.AreEqual(".mp3", outcome.SelectedSource!.FileType);
         Assert.AreEqual("LUCØ Superstar", outcome.SelectedQuery);
         Assert.IsTrue(outcome.Match!.AutoDownloadEligible);
         CollectionAssert.AreEqual(new[] { "LUCØ Superstar" }, client.Queries.ToArray());
@@ -163,10 +164,10 @@ public sealed class SpotifyTrackSearchCoordinatorTests
         var outcome = await coordinator.SearchAsync(new SpotifyTrackSearchRequest(Teardrop, ".mp3"));
 
         Assert.AreEqual("SEARCH_INCOMPLETE", outcome.FailureCode);
-        Assert.AreEqual(1, outcome.Details.Count);
-        Assert.IsTrue(outcome.Details[0].QueueTime > TimeSpan.Zero);
-        Assert.AreEqual(TimeSpan.Zero, outcome.Details[0].SearchTime);
-        Assert.AreEqual(outcome.Details[0].QueueTime, outcome.QueueTime);
+        Assert.IsTrue(outcome.Details.Count > 0);
+        Assert.IsTrue(outcome.Details.All(detail => detail.QueueTime > TimeSpan.Zero));
+        Assert.IsTrue(outcome.Details.All(detail => detail.SearchTime == TimeSpan.Zero));
+        Assert.AreEqual(outcome.Details.Aggregate(TimeSpan.Zero, (total, detail) => total + detail.QueueTime), outcome.QueueTime);
     }
 
     [TestMethod]

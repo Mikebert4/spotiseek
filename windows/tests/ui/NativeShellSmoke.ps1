@@ -11,12 +11,15 @@ param(
 $ErrorActionPreference = 'Stop'
 $resolvedExecutable = (Resolve-Path -LiteralPath $ExecutablePath).Path
 $process = $null
+$testRoot = Join-Path ([IO.Path]::GetTempPath()) ('SpotifySeek-native-smoke-' + [Guid]::NewGuid().ToString('N'))
+$testData = Join-Path $testRoot 'data'
+New-Item -ItemType Directory -Path $testData -Force | Out-Null
 
 try {
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
 
-    $process = Start-Process -FilePath $resolvedExecutable -WorkingDirectory (Split-Path -Parent $resolvedExecutable) -PassThru
+    $process = Start-Process -FilePath $resolvedExecutable -ArgumentList @('--smoke-test-no-backend', "--data-directory=$testData") -WorkingDirectory (Split-Path -Parent $resolvedExecutable) -PassThru
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
     do {
         $process.Refresh()
@@ -39,13 +42,13 @@ try {
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
     $condition = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
-        'ShellReadyStatus')
+        'WorkerStateStatus')
     $status = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
     if ($null -eq $status) {
         throw 'The native shell ready status is missing from the UI Automation tree.'
     }
-    if ($status.Current.Name -ne 'Native SpotifySeek shell ready') {
-        throw "Unexpected native shell status '$($status.Current.Name)'."
+    if ($status.Current.Name -ne 'Download engine: smoke-test-only') {
+        throw "Unexpected no-backend smoke status '$($status.Current.Name)'."
     }
 
     if (-not $process.CloseMainWindow()) {
@@ -55,7 +58,7 @@ try {
         throw "SpotifySeek did not exit within $ShutdownTimeoutSeconds seconds after its window was closed."
     }
 
-    Write-Output 'PASS: native window, accessible shell status and window-close exit.'
+    Write-Output 'PASS: native window, accessible test status and window-close exit without loading credentials or starting the backend.'
     exit 0
 }
 catch {
@@ -70,5 +73,10 @@ finally {
             [void]$process.WaitForExit(5000)
         }
         $process.Dispose()
+    }
+    $tempRootFull = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    $testRootFull = [IO.Path]::GetFullPath($testRoot)
+    if ($testRootFull.StartsWith($tempRootFull, [StringComparison]::OrdinalIgnoreCase) -and $testRootFull.StartsWith([IO.Path]::GetTempPath(), [StringComparison]::OrdinalIgnoreCase)) {
+        Remove-Item -LiteralPath $testRootFull -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

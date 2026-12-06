@@ -36,6 +36,12 @@
 #ifndef DotNetDesktopRuntimeSHA256
   #define DotNetDesktopRuntimeSHA256 "0000000000000000000000000000000000000000000000000000000000000000"
 #endif
+#ifndef NodeRuntimeVersion
+  #define NodeRuntimeVersion "24.23.0"
+#endif
+#ifndef NodeRuntimeSHA256
+  #define NodeRuntimeSHA256 "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772"
+#endif
 
 [Setup]
 {#AppIdLine}
@@ -67,6 +73,7 @@ SolidCompression=yes
 Uninstallable=yes
 RestartIfNeededByRun=no
 CloseApplications=no
+ArchiveExtraction=full
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
@@ -78,14 +85,29 @@ Source: "..\native\bin\Release\net11.0-windows10.0.26100.0\win-x64\publish\*"; D
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\runtime\node"
+
 [Code]
 var
   PrerequisiteDownloadPage: TDownloadWizardPage;
+  NodeExtractDirectory: String;
+  InstallNodeRuntime: Boolean;
 
 procedure InitializeWizard;
 begin
-  PrerequisiteDownloadPage := CreateDownloadPage('Downloading required components', 'SpotifySeek is downloading the Microsoft runtimes needed to run the app.', nil);
+  PrerequisiteDownloadPage := CreateDownloadPage('Downloading required components', 'SpotifySeek is downloading required runtimes from their publishers.', nil);
   PrerequisiteDownloadPage.ShowBaseNameInsteadOfUrl := True;
+end;
+
+function NeedsNodeRuntime: Boolean;
+begin
+#ifdef InstallerSmokeTest
+  Result := False;
+#else
+  Result := not (FileExists(ExpandConstant('{app}\runtime\node\node-v{#NodeRuntimeVersion}.ready')) and
+    FileExists(ExpandConstant('{app}\runtime\node\node.exe')));
+#endif
 end;
 
 function NeedsDotNetDesktopRuntime: Boolean;
@@ -137,11 +159,12 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
-  DotNetInstaller, WindowsAppRuntimeInstaller, VCRedistInstaller: String;
+  DotNetInstaller, WindowsAppRuntimeInstaller, VCRedistInstaller, NodeArchive, NodeEntryPoint: String;
 begin
   Result := '';
+  InstallNodeRuntime := NeedsNodeRuntime;
 
-  if NeedsDotNetDesktopRuntime or NeedsWindowsAppRuntime or NeedsVCRedist then
+  if NeedsDotNetDesktopRuntime or NeedsWindowsAppRuntime or NeedsVCRedist or InstallNodeRuntime then
   begin
     PrerequisiteDownloadPage.Clear;
     if NeedsDotNetDesktopRuntime then
@@ -156,15 +179,42 @@ begin
       PrerequisiteDownloadPage.Add(
         'https://aka.ms/vs/17/release/vc_redist.x64.exe',
         'vc_redist.x64.exe', '{#VCRedistSHA256}');
+    if InstallNodeRuntime then
+      PrerequisiteDownloadPage.Add(
+        'https://nodejs.org/download/release/v{#NodeRuntimeVersion}/node-v{#NodeRuntimeVersion}-win-x64.zip',
+        'node-v{#NodeRuntimeVersion}-win-x64.zip', '{#NodeRuntimeSHA256}');
 
     PrerequisiteDownloadPage.Show;
     try
       PrerequisiteDownloadPage.Download;
     except
-      Result := 'SpotifySeek could not download a required Microsoft runtime. Check your internet connection and try setup again.';
+      Result := 'SpotifySeek could not download a required runtime. Check your internet connection and try setup again.';
       Exit;
     finally
       PrerequisiteDownloadPage.Hide;
+    end;
+  end;
+
+  if InstallNodeRuntime then
+  begin
+    NodeArchive := ExpandConstant('{tmp}\node-v{#NodeRuntimeVersion}-win-x64.zip');
+    NodeExtractDirectory := ExpandConstant('{tmp}\SpotifySeek-NodeRuntime');
+    if not ForceDirectories(NodeExtractDirectory) then
+    begin
+      Result := 'SpotifySeek could not prepare temporary storage for the private Node runtime.';
+      Exit;
+    end;
+    try
+      ExtractArchive(NodeArchive, NodeExtractDirectory, '', True, nil);
+    except
+      Result := 'SpotifySeek could not extract the verified Node.js runtime archive.';
+      Exit;
+    end;
+    NodeEntryPoint := NodeExtractDirectory + '\node-v{#NodeRuntimeVersion}-win-x64\node.exe';
+    if not FileExists(NodeEntryPoint) then
+    begin
+      Result := 'The verified Node.js archive did not contain its expected Windows x64 executable.';
+      Exit;
     end;
   end;
 
@@ -224,4 +274,21 @@ begin
       NeedsRestart := True;
   end;
 
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  NodeEntryPoint, NodeDirectory, NodeExecutable, NodeMarker: String;
+begin
+  if (CurStep <> ssPostInstall) or not InstallNodeRuntime then
+    Exit;
+
+  NodeEntryPoint := NodeExtractDirectory + '\node-v{#NodeRuntimeVersion}-win-x64\node.exe';
+  NodeDirectory := ExpandConstant('{app}\runtime\node');
+  NodeExecutable := NodeDirectory + '\node.exe';
+  NodeMarker := NodeDirectory + '\node-v{#NodeRuntimeVersion}.ready';
+  if not ForceDirectories(NodeDirectory) or not CopyFile(NodeEntryPoint, NodeExecutable, True) then
+    RaiseException('SpotifySeek could not install its private Node.js runtime.');
+  if not SaveStringToFile(NodeMarker, '{#NodeRuntimeVersion}', False) then
+    RaiseException('SpotifySeek could not verify its private Node.js runtime version.');
 end;

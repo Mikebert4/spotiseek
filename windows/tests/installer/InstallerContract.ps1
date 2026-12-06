@@ -34,6 +34,12 @@ Assert-Contains $source "(?is)'Rbld'.*VCRedistRevision" 'VC++ runtime revision i
 Assert-Contains $source "(?im)^    if not ShellExec\('runas', DotNetInstaller" 'missing .NET Desktop Runtime requests UAC elevation'
 Assert-Contains $source 'DownloadTemporaryFile|PrerequisiteDownloadPage\.Download' 'setup downloads missing runtime packages from their vendors'
 Assert-Contains $source 'SHA256' 'downloaded runtime packages have pinned SHA-256 checks'
+Assert-Contains $source 'NodeRuntimeVersion "24\.23\.0"' 'private Node runtime version is pinned'
+Assert-Contains $source 'NodeRuntimeSHA256 "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772"' 'private Node archive uses the published x64 SHA-256'
+Assert-Contains $source 'node-v\{#NodeRuntimeVersion\}-win-x64\.zip' 'private Node x64 archive is downloaded during setup'
+Assert-Contains $source 'ExtractArchive\(NodeArchive, NodeExtractDirectory' 'private Node archive is extracted outside the installer payload'
+Assert-Contains $source 'node-v\{#NodeRuntimeVersion\}\.ready' 'private Node version marker avoids repeat downloads on upgrades'
+Assert-Contains $source '(?im)^Type: filesandordirs; Name: "\{app\}\\runtime\\node"' 'uninstall removes only the app-private Node runtime'
 Assert-Contains $source 'NeedsWindowsAppRuntime' 'Windows App Runtime installation is skipped when the matching package is registered'
 Assert-Contains $build 'WindowsAppRuntimeInstall-x64\.exe' 'build obtains the Windows App Runtime for signature and hash verification'
 Assert-Contains $build 'vc_redist\.x64\.exe' 'build obtains the x64 Visual C++ runtime for signature and hash verification'
@@ -49,7 +55,10 @@ if ($source -match '(?im)^Source: "\.\.\\tools\\(WindowsAppRuntimeInstall-x64|vc
 }
 Assert-Contains $project 'PublishUnpackagedProjectPri' 'unpackaged publish copies the app PRI resource beside the executable'
 
-if ($source -match '(?im)^\s*\[(UninstallDelete|UninstallRun)\]') {
-    throw 'Installer contract failed: uninstall must not run cleanup commands or delete user data.'
+if ($source -match '(?im)^\s*\[UninstallRun\]') {
+    throw 'Installer contract failed: uninstall must not run custom cleanup commands.'
 }
-Write-Output 'PASS: uninstall has no custom delete or run actions; data and music remain outside the app install directory.'
+if ($source -match '(?im)^Type: filesandordirs; Name: "(?!\{app\}\\runtime\\node")') {
+    throw 'Installer contract failed: uninstall may delete only the app-private Node runtime.'
+}
+Write-Output 'PASS: uninstall removes only the app-private Node runtime; user data and music remain outside the app install directory.'
