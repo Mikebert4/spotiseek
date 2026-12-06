@@ -108,6 +108,91 @@ public sealed class SpotifyTrackSearchCoordinatorTests
     }
 
     [TestMethod]
+    public async Task BusyPeerFilePairIsExcludedWithoutExcludingAnotherPeer()
+    {
+        var busy = Source("Massive Attack - Teardrop.mp3", 330, user: "PeerA");
+        var available = Source("Massive Attack - Teardrop.mp3", 330, user: "PeerB");
+        var client = new ScriptedClient(_ => [busy, available]);
+        await using var broker = CreateBroker(client);
+        var coordinator = new SpotifyTrackSearchCoordinator(broker);
+
+        var outcome = await coordinator.SearchAsync(new SpotifyTrackSearchRequest(Teardrop, ".mp3",
+            Context: new SpotifyTrackSearchContext(BusySourceKeys: new HashSet<string>([
+                SpotifyTrackMatcher.SourceKey(busy)]))));
+
+        Assert.IsTrue(outcome.Selected);
+        Assert.AreEqual("PeerB", outcome.SelectedSource!.User);
+    }
+
+    [TestMethod]
+    public async Task PacedQueueMayOutlastSearchBudgetAndStillComplete()
+    {
+        var exact = Source("Massive Attack - Teardrop.mp3", 330);
+        var client = new ScriptedClient(_ => [exact]);
+        await using var broker = CreateBroker(client);
+        broker.SetConnected(false);
+        var coordinator = new SpotifyTrackSearchCoordinator(broker, new SpotifyTrackSearchCoordinatorOptions
+        {
+            MaximumSearchTime = TimeSpan.FromMilliseconds(60),
+            PacedQueueWaitIsUnbounded = true,
+        });
+
+        var search = coordinator.SearchAsync(new SpotifyTrackSearchRequest(Teardrop, ".mp3"));
+        await Task.Delay(120);
+        Assert.IsFalse(search.IsCompleted, "Pacing or reconnect wait should not consume the response-time allowance.");
+        broker.SetConnected(true);
+
+        var outcome = await search.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsTrue(outcome.Selected);
+        Assert.AreEqual(1, client.Queries.Count);
+    }
+
+    [TestMethod]
+    public async Task FailedQueuedQueryReportsQueueTimeInItsDetail()
+    {
+        var client = new ScriptedClient(_ => []);
+        await using var broker = CreateBroker(client);
+        broker.SetConnected(false);
+        var coordinator = new SpotifyTrackSearchCoordinator(broker, new SpotifyTrackSearchCoordinatorOptions
+        {
+            MaximumSearchTime = TimeSpan.FromSeconds(1),
+            MaximumQueueTime = TimeSpan.FromMilliseconds(30),
+            PacedQueueWaitIsUnbounded = false,
+        });
+
+        var outcome = await coordinator.SearchAsync(new SpotifyTrackSearchRequest(Teardrop, ".mp3"));
+
+        Assert.AreEqual("SEARCH_INCOMPLETE", outcome.FailureCode);
+        Assert.AreEqual(1, outcome.Details.Count);
+        Assert.IsTrue(outcome.Details[0].QueueTime > TimeSpan.Zero);
+        Assert.AreEqual(TimeSpan.Zero, outcome.Details[0].SearchTime);
+        Assert.AreEqual(outcome.Details[0].QueueTime, outcome.QueueTime);
+    }
+
+    [TestMethod]
+    public async Task FailedStartedQueryReportsSearchTimeInItsDetail()
+    {
+        var client = new ScriptedClient(async query =>
+        {
+            if (query == "Massive Attack Teardrop")
+            {
+                await Task.Delay(35);
+                throw new IOException("synthetic transport failure");
+            }
+            return [];
+        });
+        await using var broker = CreateBroker(client);
+        var coordinator = new SpotifyTrackSearchCoordinator(broker);
+
+        var outcome = await coordinator.SearchAsync(new SpotifyTrackSearchRequest(Teardrop, ".mp3"));
+
+        var failed = outcome.Details.Single(item => item.ErrorCode == "SEARCH_ERROR");
+        Assert.IsTrue(failed.SearchTime > TimeSpan.Zero);
+        Assert.AreEqual(outcome.Details.Aggregate(TimeSpan.Zero, (total, item) => total + item.SearchTime), outcome.SearchTime);
+        Assert.AreEqual(outcome.Details.Aggregate(TimeSpan.Zero, (total, item) => total + item.QueueTime), outcome.QueueTime);
+    }
+
+    [TestMethod]
     public async Task FullyCompletedEmptyPlanIsNotFoundAndReportsEveryPlannedQuery()
     {
         var client = new ScriptedClient(_ => []);
@@ -154,6 +239,25 @@ public sealed class SpotifyTrackSearchCoordinatorTests
 
         Assert.AreEqual("CANCELLED", error.Code);
         Assert.AreEqual(0, client.Queries.Count);
+    }
+
+    [TestMethod]
+    public async Task CancellationBetweenFallbackQueriesUsesConsistentSearchError()
+    {
+        var client = new ScriptedClient(_ => []);
+        await using var broker = CreateBroker(client);
+        var coordinator = new SpotifyTrackSearchCoordinator(broker);
+        using var cancellation = new CancellationTokenSource();
+
+        var error = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(async () =>
+            await coordinator.SearchAsync(new SpotifyTrackSearchRequest(Teardrop, ".mp3"), progress =>
+            {
+                if (progress.Details.Count > 0)
+                    cancellation.Cancel();
+            }, cancellation.Token));
+
+        Assert.AreEqual("CANCELLED", error.Code);
+        Assert.AreEqual(1, client.Queries.Count);
     }
 
     private static SpotifySeekSearchBroker CreateBroker(ISoulseekSearchClient client) => new(

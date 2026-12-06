@@ -6,6 +6,7 @@ public sealed record SpotifyTrackSearchContext(
     IReadOnlyList<SoulseekTrackSource>? Results = null,
     IReadOnlyList<SoulseekTrackSource>? ReviewResults = null,
     IReadOnlySet<string>? ExcludedPeers = null,
+    IReadOnlySet<string>? BusySourceKeys = null,
     SpotifyTrackSearchError? LastError = null);
 
 public sealed record SpotifyTrackSearchRequest(
@@ -123,6 +124,9 @@ public sealed class SpotifyTrackSearchCoordinator
         {
             if (context.ExcludedPeers?.Any(peer => string.Equals(peer.Trim(), source.User?.Trim(), StringComparison.OrdinalIgnoreCase)) == true)
                 return true;
+            if (context.BusySourceKeys?.Any(key => string.Equals(key,
+                    SpotifyTrackMatcher.SourceKey(source), StringComparison.OrdinalIgnoreCase)) == true)
+                return true;
             return false;
         }
 
@@ -173,7 +177,8 @@ public sealed class SpotifyTrackSearchCoordinator
         var completedPlans = 0;
         for (var index = 0; index < plans.Count; index++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+                throw Cancelled();
             var plan = plans[index];
             var queryLeft = options.MaximumSearchTime - searchTime;
             var queueLeft = options.PacedQueueWaitIsUnbounded
@@ -181,7 +186,7 @@ public sealed class SpotifyTrackSearchCoordinator
                 : options.MaximumQueueTime - queueTime;
             var elapsedWall = timeProvider.GetElapsedTime(startedAt, timeProvider.GetTimestamp());
             var wallLeft = wallAllowance is { } maximumWall ? maximumWall - elapsedWall : (TimeSpan?)null;
-            var remaining = Min(queryLeft, Sum(queryLeft, queueLeft), wallLeft);
+            var remaining = Min(Sum(queryLeft, queueLeft), wallLeft);
             if (queryLeft <= TimeSpan.Zero || queueLeft is { } remainingQueue && remainingQueue <= TimeSpan.Zero
                 || remaining is { } remainingTime && remainingTime <= TimeSpan.Zero)
                 break;
@@ -192,7 +197,7 @@ public sealed class SpotifyTrackSearchCoordinator
                 break;
 
             queryStartedAt = timeProvider.GetTimestamp();
-            long transportStartedAt = 0;
+            long transportStartedAt = long.MinValue;
             Report(plan.Kind, plan.Query, index, queued: false);
             var fresh = request.ForceFresh || index == 0
                 && (context.LastError is not null || request.ApprovedSource is not null
@@ -279,15 +284,19 @@ public sealed class SpotifyTrackSearchCoordinator
                 var endedAt = timeProvider.GetTimestamp();
                 var startedAtForTransport = Interlocked.Read(ref transportStartedAt);
                 var elapsed = timeProvider.GetElapsedTime(queryStartedAt, endedAt);
-                if (startedAtForTransport == 0)
-                    queueTime += elapsed;
+                var failedQueueTime = elapsed;
+                var failedSearchTime = TimeSpan.Zero;
+                if (startedAtForTransport == long.MinValue)
+                    queueTime += failedQueueTime;
                 else
                 {
-                    queueTime += timeProvider.GetElapsedTime(queryStartedAt, startedAtForTransport);
-                    searchTime += timeProvider.GetElapsedTime(startedAtForTransport, endedAt);
+                    failedQueueTime = timeProvider.GetElapsedTime(queryStartedAt, startedAtForTransport);
+                    failedSearchTime = timeProvider.GetElapsedTime(startedAtForTransport, endedAt);
+                    queueTime += failedQueueTime;
+                    searchTime += failedSearchTime;
                 }
                 var code = exception is SpotifySeekSearchException searchException ? searchException.Code : "SEARCH_ERROR";
-                details.Add(new SpotifyTrackSearchQueryDetail(plan.Kind, plan.Query, 0, TimeSpan.Zero, TimeSpan.Zero,
+                details.Add(new SpotifyTrackSearchQueryDetail(plan.Kind, plan.Query, 0, failedSearchTime, failedQueueTime,
                     elapsed, false, code));
             }
         }
