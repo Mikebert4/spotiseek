@@ -5,7 +5,8 @@ param(
     [ValidateRange(1, 120)]
     [int]$StartupTimeoutSeconds = 30,
     [ValidateRange(1, 60)]
-    [int]$ShutdownTimeoutSeconds = 10
+    [int]$ShutdownTimeoutSeconds = 10,
+    [switch]$Reviews
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,11 +16,53 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('SpotifySeek-native-smoke-' + 
 $testData = Join-Path $testRoot 'data'
 New-Item -ItemType Directory -Path $testData -Force | Out-Null
 
+function Wait-SmokeElement {
+    param([string]$Name, [string]$AutomationId, [string]$NamePrefix, [switch]$Gone)
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(8)
+    do {
+        if ($NamePrefix) {
+            $elements = $window.FindAll(
+                [System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($element in $elements) {
+                if ($element.Current.Name.StartsWith($NamePrefix)) { return $element }
+            }
+        } else {
+            $property = if ($AutomationId) {
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty
+            } else {
+                [System.Windows.Automation.AutomationElement]::NameProperty
+            }
+            $value = if ($AutomationId) { $AutomationId } else { $Name }
+            $condition = [System.Windows.Automation.PropertyCondition]::new($property, $value)
+            $element = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+            if ($Gone -and $null -eq $element) { return }
+            if (-not $Gone -and $null -ne $element) { return $element }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTimeOffset]::UtcNow -lt $deadline)
+    if ($Reviews) {
+        $visibleNames = foreach ($element in $window.FindAll(
+            [System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition)) {
+            if ($element.Current.Name) { $element.Current.Name }
+        }
+        Write-Host ($visibleNames -join ' | ')
+    }
+    throw "Could not find the control '$Name$AutomationId$NamePrefix'."
+}
+
+function Invoke-SmokeButton {
+    param([System.Windows.Automation.AutomationElement]$Element)
+    $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
 try {
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
 
-    $process = Start-Process -FilePath $resolvedExecutable -ArgumentList @('--smoke-test-no-backend', "--data-directory=$testData") -WorkingDirectory (Split-Path -Parent $resolvedExecutable) -PassThru
+    $mode = if ($Reviews) { '--smoke-test-reviews' } else { '--smoke-test-no-backend' }
+    $process = Start-Process -FilePath $resolvedExecutable -ArgumentList @($mode, "`"--data-directory=$testData`"") -WorkingDirectory (Split-Path -Parent $resolvedExecutable) -PassThru
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
     do {
         $process.Refresh()
@@ -74,6 +117,29 @@ try {
         }
     }
 
+    if ($Reviews) {
+        $null = Wait-SmokeElement -Name 'Needs checking (3)'
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Review match')
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Later')
+        Wait-SmokeElement -Name 'Later' -Gone
+        # Let the WinUI close animation finish before invoking the underlying button.
+        Start-Sleep -Milliseconds 500
+        $null = Wait-SmokeElement -Name 'Needs checking (3)'
+
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Review match')
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Download selected version')
+        $null = Wait-SmokeElement -Name 'Needs checking (2)'
+        $null = Wait-SmokeElement -Name 'Fixture action: approve approve'
+
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Review match')
+        Invoke-SmokeButton (Wait-SmokeElement -NamePrefix 'None look right')
+        $null = Wait-SmokeElement -Name 'Needs checking (1)'
+        $null = Wait-SmokeElement -Name 'Fixture action: reject reject'
+
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Review match')
+        $null = Wait-SmokeElement -Name 'Later'
+    }
+
     if (-not $process.CloseMainWindow()) {
         throw 'Windows did not accept a close request for the native app window.'
     }
@@ -81,7 +147,11 @@ try {
         throw "SpotifySeek did not exit within $ShutdownTimeoutSeconds seconds after its window was closed."
     }
 
-    Write-Output 'PASS: native window, accessible status, settings, review/activity controls and window-close exit without loading credentials or starting the backend.'
+    if ($Reviews) {
+        Write-Output 'PASS: native Later, approve and reject actions, activity updates, and window-close exit with a review dialog open.'
+    } else {
+        Write-Output 'PASS: native window, accessible status, settings, review/activity controls and window-close exit without loading credentials or starting the backend.'
+    }
     exit 0
 }
 catch {

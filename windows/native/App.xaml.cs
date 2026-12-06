@@ -22,7 +22,7 @@ public sealed partial class App : Application
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             Environment.GetCommandLineArgs().Skip(1).ToArray());
         SmokeTestWithoutBackend = Environment.GetCommandLineArgs().Skip(1)
-            .Any(argument => string.Equals(argument, "--smoke-test-no-backend", StringComparison.Ordinal));
+            .Any(argument => argument is "--smoke-test-no-backend" or "--smoke-test-reviews");
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)

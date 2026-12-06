@@ -24,7 +24,7 @@ public sealed partial class MainWindow : Window
     private readonly CancellationTokenSource _windowLifetime = new();
     private readonly SpotifyPkceTokenClient _spotifyTokenClient = new();
     private readonly SpotifyWebApiClient _spotifyWebApiClient = new();
-    private readonly SpotifyWorkerApiClient _spotifyWorkerApiClient = new();
+    private readonly SpotifyWorkerApiClient _spotifyWorkerApiClient;
     private readonly SpotifyWorkerJobMonitor _spotifyWorkerJobMonitor = new();
     private readonly SpotifyOAuthTokenStore _spotifyTokenStore;
     private readonly SpotifyNativePreferencesStore _nativePreferencesStore;
@@ -63,6 +63,13 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
 
+#if DEBUG
+        _reviewSmokeActive = Environment.GetCommandLineArgs().Contains("--smoke-test-reviews", StringComparer.Ordinal);
+        _spotifyWorkerApiClient = _reviewSmokeActive ? CreateReviewSmokeClient() : new();
+#else
+        _spotifyWorkerApiClient = new();
+#endif
+
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
 
@@ -100,6 +107,13 @@ public sealed partial class MainWindow : Window
 
     private void OnRootFrameLoaded(object sender, RoutedEventArgs args)
     {
+#if DEBUG
+        if (_reviewSmokeActive)
+        {
+            if (RootFrame.Content is MainPage reviewPage) InitialiseReviewSmoke(reviewPage);
+            return;
+        }
+#endif
         if (((App)Application.Current).SmokeTestWithoutBackend)
         {
             if (RootFrame.Content is MainPage page) page.SetSmokeTestMode();
@@ -216,7 +230,7 @@ public sealed partial class MainWindow : Window
 
     private async Task RefreshOverviewAsync(CancellationToken cancellationToken, bool waitForTurn = true)
     {
-        if (_isClosing || _workerSupervisor.State != WorkerState.Ready) return;
+        if (_isClosing || !CanReadWorkerOverview) return;
         try
         {
             if (!await _overviewRefreshGate.WaitAsync(waitForTurn ? Timeout.Infinite : 0, cancellationToken)) return;
@@ -233,6 +247,17 @@ public sealed partial class MainWindow : Window
         {
             if (!_isClosing && RootFrame.Content is MainPage page)
                 page.SetActivityFailure("Could not refresh recent activity: " + exception.Message);
+        }
+    }
+
+    private bool CanReadWorkerOverview
+    {
+        get
+        {
+#if DEBUG
+            if (_reviewSmokeActive) return true;
+#endif
+            return _workerSupervisor.State == WorkerState.Ready;
         }
     }
 
