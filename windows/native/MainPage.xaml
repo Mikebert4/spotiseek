@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="SpotifySeek_Native.MainPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:local="using:SpotifySeek_Native"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    AutomationProperties.AutomationId="SpotifySeekMainPage"
+    mc:Ignorable="d">
+
+    <Grid Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+        <ScrollViewer HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto">
+            <StackPanel
+                MaxWidth="960"
+                HorizontalAlignment="Center"
+                Padding="32,28"
+                Spacing="24">
+
+                <StackPanel Orientation="Horizontal" Spacing="16">
+                    <Image
+                        x:Name="SpotifySeekLogo"
+                        Width="64"
+                        Height="64"
+                        Stretch="Uniform"
+                        AutomationProperties.Name="SpotifySeek logo" />
+                    <StackPanel VerticalAlignment="Center" Spacing="4">
+                        <TextBlock Text="SpotifySeek" Style="{StaticResource TitleTextBlockStyle}" />
+                        <TextBlock
+                            Text="Find the tracks you love."
+                            Style="{StaticResource SubtitleTextBlockStyle}"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </StackPanel>
+
+                <Border
+                    Padding="24"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12">
+                    <StackPanel Spacing="16">
+                        <TextBlock
+                            Text="Native desktop app"
+                            Style="{StaticResource SubtitleTextBlockStyle}"
+                            FontWeight="SemiBold" />
+                        <InfoBar
+                            x:Name="AppStatusInfoBar"
+                            AutomationProperties.Name="SpotifySeek is ready to continue"
+                            IsOpen="True"
+                            IsClosable="False"
+                            Severity="Informational"
+                            Title="SpotifySeek is ready to continue"
+                            Message="The native window is in place. Spotify login and the existing download engine are being connected in the next migration stage." />
+                        <TextBlock
+                            AutomationProperties.AutomationId="ShellReadyStatus"
+                            Text="Native SpotifySeek shell ready"
+                            FontWeight="SemiBold" />
+                    </StackPanel>
+                </Border>
+
+                <StackPanel Spacing="8">
+                    <TextBlock Text="What this app will bring together" Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock Text="Spotify playlists, track search, download progress and review tools in one Windows window." TextWrapping="Wrap" />
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</Page>

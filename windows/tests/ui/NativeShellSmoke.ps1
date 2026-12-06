@@ -1,0 +1,74 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [string]$ExecutablePath,
+    [ValidateRange(1, 120)]
+    [int]$StartupTimeoutSeconds = 30,
+    [ValidateRange(1, 60)]
+    [int]$ShutdownTimeoutSeconds = 10
+)
+
+$ErrorActionPreference = 'Stop'
+$resolvedExecutable = (Resolve-Path -LiteralPath $ExecutablePath).Path
+$process = $null
+
+try {
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+
+    $process = Start-Process -FilePath $resolvedExecutable -WorkingDirectory (Split-Path -Parent $resolvedExecutable) -PassThru
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
+    do {
+        $process.Refresh()
+        if ($process.HasExited) {
+            throw "SpotifySeek exited during startup with code $($process.ExitCode)."
+        }
+        if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTimeOffset]::UtcNow -lt $deadline)
+
+    if ($process.MainWindowHandle -eq [IntPtr]::Zero) {
+        throw "SpotifySeek did not create a visible window within $StartupTimeoutSeconds seconds."
+    }
+    if ($process.MainWindowTitle -ne 'SpotifySeek') {
+        throw "Unexpected window title '$($process.MainWindowTitle)'."
+    }
+
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+        'ShellReadyStatus')
+    $status = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($null -eq $status) {
+        throw 'The native shell ready status is missing from the UI Automation tree.'
+    }
+    if ($status.Current.Name -ne 'Native SpotifySeek shell ready') {
+        throw "Unexpected native shell status '$($status.Current.Name)'."
+    }
+
+    if (-not $process.CloseMainWindow()) {
+        throw 'Windows did not accept a close request for the native app window.'
+    }
+    if (-not $process.WaitForExit($ShutdownTimeoutSeconds * 1000)) {
+        throw "SpotifySeek did not exit within $ShutdownTimeoutSeconds seconds after its window was closed."
+    }
+
+    Write-Output 'PASS: native window, accessible shell status and window-close exit.'
+    exit 0
+}
+catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+finally {
+    if ($null -ne $process) {
+        $process.Refresh()
+        if (-not $process.HasExited) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+        }
+        $process.Dispose()
+    }
+}

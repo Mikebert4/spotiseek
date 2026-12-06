@@ -1,0 +1,125 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$SetupPath,
+    [string]$ProductName = 'SpotifySeek Installer Smoke'
+)
+
+$ErrorActionPreference = 'Stop'
+$setup = (Resolve-Path -LiteralPath $SetupPath).Path
+$windowsRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$artifactRoot = [IO.Path]::GetFullPath((Join-Path $windowsRoot 'artifacts\installer-smoke'))
+$uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$startMenuRoot = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+$startMenuLink = Join-Path (Join-Path $startMenuRoot $ProductName) ($ProductName + '.lnk')
+$desktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) ($ProductName + '.lnk')
+$runId = [Guid]::NewGuid().ToString('N')
+$runRoot = Join-Path $artifactRoot $runId
+$installDirectory = Join-Path $runRoot 'install'
+$localFixtureDirectory = Join-Path $env:LOCALAPPDATA ('SpotifySeekInstallerSmoke\' + $runId)
+$musicFixtureDirectory = Join-Path $runRoot 'music\Fixture Playlist'
+$installAttempted = $false
+$uninstallSucceeded = $false
+$dataFixturePath = Join-Path $localFixtureDirectory 'synthetic-history.json'
+$musicFixturePath = Join-Path $musicFixtureDirectory 'synthetic-track.mp3'
+
+function Get-SpotifySeekEntries {
+    if (-not (Test-Path -LiteralPath $uninstallRoot)) { return @() }
+    $entries = foreach ($key in Get-ChildItem -LiteralPath $uninstallRoot -ErrorAction SilentlyContinue) {
+        $properties = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+        if ($properties.DisplayName -eq $ProductName) {
+            [pscustomobject]@{ KeyPath = $key.PSPath; Properties = $properties }
+        }
+    }
+    return @($entries)
+}
+
+function Assert-InSmokeRoot {
+    param([Parameter(Mandatory)][string]$Path)
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $rootPath = [IO.Path]::GetFullPath($artifactRoot).TrimEnd('\') + '\'
+    if (-not $fullPath.StartsWith($rootPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove a path outside the installer smoke folder: $fullPath"
+    }
+    return $fullPath
+}
+
+function Invoke-Setup {
+    param([string[]]$AdditionalArguments, [string]$LogName)
+    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDirectory", "/LOG=$(Join-Path $runRoot $LogName)") + $AdditionalArguments
+    $process = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "SpotifySeek setup returned exit code $($process.ExitCode). See $LogName." }
+}
+
+function Invoke-Uninstall {
+    $uninstaller = Join-Path $installDirectory 'unins000.exe'
+    if (-not (Test-Path -LiteralPath $uninstaller)) { return $false }
+    $process = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+    return ($process.ExitCode -eq 0)
+}
+
+$priorEntries = @(Get-SpotifySeekEntries)
+if ($priorEntries.Count -gt 0) { throw "A '$ProductName' Add/Remove Programs entry already exists. The smoke test will not modify an existing installation." }
+if (Test-Path -LiteralPath $startMenuLink) { throw "A '$ProductName' Start Menu shortcut already exists. The smoke test will not replace it." }
+if (Test-Path -LiteralPath $desktopLink) { throw "A '$ProductName' desktop shortcut already exists. The smoke test will not replace it." }
+if (Test-Path -LiteralPath $runRoot) { throw 'The generated smoke-test directory already exists; refusing to reuse it.' }
+if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'The SpotifySeek installer executable does not exist.' }
+
+try {
+    New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path $localFixtureDirectory -Force | Out-Null
+    New-Item -ItemType Directory -Path $musicFixtureDirectory -Force | Out-Null
+    [IO.File]::WriteAllText($dataFixturePath, '{"version":1,"fixture":"preserve-on-uninstall"}', [Text.Encoding]::UTF8)
+    [IO.File]::WriteAllBytes($musicFixturePath, [byte[]](0, 1, 2, 3, 254, 255))
+    $dataFixtureHash = (Get-FileHash -LiteralPath $dataFixturePath -Algorithm SHA256).Hash
+    $musicFixtureHash = (Get-FileHash -LiteralPath $musicFixturePath -Algorithm SHA256).Hash
+
+    $installAttempted = $true
+    Invoke-Setup -AdditionalArguments @() -LogName 'install-default-tasks.log'
+    if (-not (Test-Path -LiteralPath (Join-Path $installDirectory 'SpotifySeek.Native.exe'))) { throw 'The app executable was not installed.' }
+    if (-not (Test-Path -LiteralPath $startMenuLink)) { throw 'The Start Menu shortcut was not installed.' }
+    if (Test-Path -LiteralPath $desktopLink) { throw 'The optional desktop shortcut was created even though its task was unchecked.' }
+    $entries = @(Get-SpotifySeekEntries)
+    if ($entries.Count -ne 1) { throw "Expected one Add/Remove Programs entry; found $($entries.Count)." }
+    $registeredInstallDirectory = [IO.Path]::GetFullPath([string]$entries[0].Properties.InstallLocation).TrimEnd('\')
+    $expectedInstallDirectory = [IO.Path]::GetFullPath($installDirectory).TrimEnd('\')
+    if (-not $registeredInstallDirectory.Equals($expectedInstallDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "The uninstall registry entry points at an unexpected install directory: '$registeredInstallDirectory'."
+    }
+    if ($entries[0].Properties.UninstallString -notmatch [Regex]::Escape((Join-Path $installDirectory 'unins000.exe'))) { throw 'The Add/Remove Programs command does not point at the installed uninstaller.' }
+
+    Invoke-Setup -AdditionalArguments @('/TASKS=desktopicon') -LogName 'upgrade-with-desktop-shortcut.log'
+    if (-not (Test-Path -LiteralPath $desktopLink)) { throw 'The optional desktop shortcut task did not create the desktop icon.' }
+    $entries = @(Get-SpotifySeekEntries)
+    if ($entries.Count -ne 1) { throw "An in-place upgrade created duplicate Add/Remove Programs entries ($($entries.Count))." }
+
+    if (-not (Invoke-Uninstall)) { throw 'The SpotifySeek uninstaller failed.' }
+    $uninstallSucceeded = $true
+    if (Test-Path -LiteralPath (Join-Path $installDirectory 'SpotifySeek.Native.exe')) { throw 'The app executable remains after uninstall.' }
+    if (Test-Path -LiteralPath $startMenuLink) { throw 'The Start Menu shortcut remains after uninstall.' }
+    if (Test-Path -LiteralPath $desktopLink) { throw 'The desktop shortcut remains after uninstall.' }
+    if (@(Get-SpotifySeekEntries).Count -ne 0) { throw 'The Add/Remove Programs entry remains after uninstall.' }
+    if ((Get-FileHash -LiteralPath $dataFixturePath -Algorithm SHA256).Hash -ne $dataFixtureHash) { throw 'The synthetic persistent-state fixture changed during install or uninstall.' }
+    if ((Get-FileHash -LiteralPath $musicFixturePath -Algorithm SHA256).Hash -ne $musicFixtureHash) { throw 'The synthetic music fixture changed during install or uninstall.' }
+
+    Write-Output 'PASS: per-user install, Start Menu, optional desktop shortcut, in-place upgrade, Add/Remove Programs cleanup and preserved state/music fixtures.'
+}
+finally {
+    if ($installAttempted -and -not $uninstallSucceeded) {
+        if (Invoke-Uninstall) {
+            $uninstallSucceeded = $true
+        }
+        else {
+            Write-Warning "The smoke-test installation could not be automatically removed. Its test-only folder remains at $installDirectory."
+        }
+    }
+    if ($uninstallSucceeded) {
+        $safeRunRoot = Assert-InSmokeRoot -Path $runRoot
+        if (Test-Path -LiteralPath $safeRunRoot) { Remove-Item -LiteralPath $safeRunRoot -Recurse -Force }
+    }
+    if (Test-Path -LiteralPath $localFixtureDirectory) {
+        $expectedParent = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'SpotifySeekInstallerSmoke')).TrimEnd('\') + '\'
+        $actualFixture = [IO.Path]::GetFullPath($localFixtureDirectory)
+        if (-not $actualFixture.StartsWith($expectedParent, [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to remove a preservation fixture outside its test-only folder.' }
+        Remove-Item -LiteralPath $actualFixture -Recurse -Force
+    }
+}

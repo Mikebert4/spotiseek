@@ -1,0 +1,68 @@
+# SpotifySeek native Windows migration
+
+## Agreed product rules
+
+- The user interface is a native WinUI 3 application written in C# with Windows App SDK controls. Do not embed a webpage or use Electron, Tauri, or WebView for the product UI.
+- Windows x64 is the only initial target.
+- The existing Node downloader remains a supervised child process during the first migration. A later backend merge is a separate stage.
+- Spotify approval opens the user's normal browser and returns to SpotifySeek through Authorization Code with PKCE.
+- Closing the main window with the red X cancels work, cleans partial transfers, stops the Node worker and exits. There is no tray process, hidden service, or auto-restart.
+- Existing music, history, skips, match feedback, reviews, credentials and download-location choices remain in place and configurable. The native application may start with clean code, but must not silently reset user state.
+- Ship a conventional x64 installer with Start Menu entry, optional desktop shortcut, Add/Remove Programs uninstall, and no removal of user music or settings. Keep the publish layout suitable for a future portable distribution.
+- Do not rename, move, overwrite, or delete completed music files during migration.
+
+## Staged plan and acceptance gates
+
+Each stage starts with a short challenge review: expected benefit, strongest counterargument, data/process risks and a test that could disprove the approach. Record the outcome below before moving to the next stage.
+
+| Stage | Work | Required evidence before advancing |
+|---|---|---|
+| 1. Freeze current behaviour and data | Preserve the current Node implementation and document its persistence contracts. | Existing backend suite passes; data filenames, versions and locations are recorded; no live job is interrupted. |
+| 2. Native shell and installer skeleton | Create the x64 WinUI 3 app shell and installer project. Keep the interface native and keep user data outside the install directory. | Windows x64 build succeeds; native UI smoke test passes; install/uninstall test preserves user data and music. **Complete:** x64 Release publish and production setup compile passed; native shell smoke passed on Debug, Release and published app; 14 core tests and 18 installer contract assertions passed; unique-identity installer integration smoke passed install, shortcut, upgrade, ARP removal and state/music preservation. |
+| 3. Process supervision | Make the native app the sole owner of the Node worker lifecycle and logs. | Automated tests cover startup, readiness, unexpected exit, cancellation, graceful stop and no orphan process after window close. |
+| 4. Existing worker integration | Start the existing Node server behind the app; migrate Spotify login to PKCE and pass credentials safely. | Integration tests cover OAuth callback/state, worker health, restart and data path; no credential appears in logs or command lines. |
+| 5. Download workflow | Port playlist selection, latest refresh, preview, start/cancel, song table and progress. | UI-to-worker contract tests cover a fake playlist and transfer; live acceptance confirms current Spotify data and correct destinations. |
+| 6. User libraries and settings | Port reviews, skips, search feedback, folder selection, parallelism and activity/log views. | Persistence and UI tests prove round trips without changing existing files or settings. |
+| 7. Private IPC | Replace loopback HTTP with a Windows named-pipe protocol. | Protocol tests cover framing, malformed input, cancellation, backpressure, authorization and worker disconnect. |
+| 8. Remove old UI launch path | Stop using React and the visible PowerShell launcher after parity is demonstrated. | End-to-end test proves the native window owns all services and red-X shutdown leaves none; source scan confirms no WebView-based UI. |
+| 9. Release hardening | Build the x64 installer and test upgrades, uninstall, crash recovery and long batches. | Installer tests verify shortcuts, ARP entry, clean removal, preserved AppData/music and x64-only output. |
+| 10. Optional backend merge | Consider porting Node logic into C# only after native parity. | Separate design review and behavioural parity suite; do not combine with the UI migration. |
+
+## Stage 1 baseline (2026-12-06)
+
+- Existing backend regression suite: 120 passed, 0 failed.
+- WinUI 3 project scaffold generated with the Microsoft WinApp CLI 0.8.0 and built for `win-x64`: 0 warnings, 0 errors.
+- The prior SpotifySeek backend was not reachable during the snapshot; no live job was interrupted.
+- Existing persisted state is under `%LOCALAPPDATA%\SpotifySeek`. Current files include `download-history.json`, `download-settings.json`, `skipped-songs.json`, `track-matches.json`, `search-policy.json`, and encrypted PowerShell `settings.xml`.
+- The JSON state files use version 1. The download folder and parallel limit are in `download-settings.json`; credentials are in the encrypted `settings.xml`. Do not copy credential values into test fixtures, logs or repository files.
+- Original state files and music files have not been modified by this migration work.
+
+## Current stage
+
+Stages 1, 2 and 3 are complete; Stage 4 is in progress. The WinUI project is isolated at `windows/native`. The React client and Node downloader remain available as the existing backend while native integration proceeds.
+
+## Challenge review for Stage 2
+
+- **Case for:** WinUI 3 gives SpotifySeek the native Windows control and accessibility model agreed for the product, while a separate core library keeps business and migration logic testable without launching a window.
+- **Counterargument:** WinUI 3 packaging and runtime deployment add moving parts compared with WPF; a packaged template can also complicate a conventional installer and future portable build.
+- **Decision:** Keep the UI on WinUI 3 and use a framework-dependent unpackaged x64 app with a conventional per-user Inno Setup installer. Bundle the Windows App Runtime and VC++ redistributable so setup can prepare prerequisites; keep user files outside the install directory. A separate portable profile remains a later option.
+- **Stage 2 evidence:** `dotnet test windows\SpotifySeek.Native.sln --configuration Release -p:Platform=x64` passed 14 tests; `windows\tests\installer\InstallerContract.ps1` passed 18 assertions; `windows\tests\ui\NativeShellSmoke.ps1` passed against Debug, Release and Release publish output; installer integration smoke passed using a unique test identity and verified install, Start Menu/optional desktop links, in-place upgrade, Add/Remove Programs cleanup, and preservation of synthetic state/music files. The production x64 installer compiled successfully to `windows\artifacts\installer\SpotifySeek-Setup-x64.exe` (202,612,305 bytes). These are local build/test results; a clean Windows profile/machine dependency install remains unverified and belongs in Stage 9.
+- **Installer tooling note:** The standard Inno Setup compiler installer hit Windows access denied while creating its per-user Start Menu/registry entries. Installing the compiler in portable mode succeeded. This did not come from SpotifySeek setup; SpotifySeek's own installer is configured for per-user installation without mandatory elevation.
+- **Unresolved release consideration:** Inno Setup 7 showed a non-commercial-use notice. Confirm the applicable licence before any commercial release.
+
+## Challenge review for Stage 3
+
+- **Case for:** A single supervisor in the WinUI app can own worker startup, readiness, log streaming, cancellation and shutdown, making the red-X lifecycle testable and preventing stray Node processes.
+- **Counterargument:** Process-tree termination can be unreliable if the worker spawns descendants, while aggressive kill-on-close could truncate active downloads or corrupt partial-transfer handling.
+- **Risks to control:** Determine the existing cancellation/partial-file cleanup contract first; launch the worker without exposing secrets in arguments; use an OS process Job Object (or equivalent ownership boundary) and a graceful-stop timeout before forced termination; do not add background restart behaviour.
+- **Disconfirming tests:** Fake worker integration tests should exercise startup failure, readiness timeout, unexpected exit, graceful stop, cancellation, stubborn descendants and app/window close, asserting that no owned process survives and completed files are untouched.
+- **Decision:** Use an injectable worker contract, loopback readiness probe and Windows Job Object with kill-on-close. Try the backend's stdin `shutdown` command first, then terminate the owned process tree after a bounded timeout. Do not restart automatically.
+- **Stage 3 evidence:** The Windows x64 test suite passed 30 tests with 0 failures and 0 skips, including real process-job tests for descendant cleanup, forced shutdown and stdout/stderr draining. Release build passed with 0 warnings and 0 errors; native window smoke passed. The shell owns the supervisor and the red-X path awaits its stop operation. Stage 4 will start the real Node backend through this contract.
+
+## Challenge review for Stage 4
+
+- **Case for:** Running the existing Node server as a child preserves proven download behaviour while the native UI is built in stages.
+- **Counterargument:** The legacy server assumes environment-based credentials and loopback HTTP, which can expose secrets or create port conflicts if the native boundary is careless.
+- **Risks to control:** Preserve the existing `%LOCALAPPDATA%\\SpotifySeek` data files; read the DPAPI-encrypted settings without logging credential values; keep secrets out of command-line arguments and inherited unrelated environment; redact worker output; never connect real Spotify or Soulseek during tests.
+- **Decision:** Build a fixed-port (`127.0.0.1:8888`) launch specification for `node.exe server\\index.js`, with an explicit Windows environment allowlist, `SPOTIFYSEEK_SUPERVISED=1`, startup readiness and secret redaction. Load the existing encrypted credentials only after the dummy-value launch contract is tested.
+- **Progress evidence:** The launch-spec builder validates the backend entry point and four required credential names, passes credentials only through the child environment, and excludes arbitrary parent environment values. Tests use dummy values and verify no secret appears in arguments or supervisor logs. Actual encrypted-settings import, Node startup, OAuth PKCE and end-to-end download remain incomplete; Stage 4 is not complete.

@@ -1,0 +1,44 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "native", "native", "{2F2BA0B1-8447-348E-8DA4-622F0257D38B}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SpotifySeek.Native", "native\SpotifySeek.Native.csproj", "{1CF29BC9-E36E-4BB4-AB4B-03414EA4D2C3}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "core", "core", "{FBF56CC3-7AE6-AD2D-3F14-7F97FD322CD6}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SpotifySeek.Native.Core", "core\SpotifySeek.Native.Core.csproj", "{6C679BD4-8E0F-430E-A5F1-1013C78C922E}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05-4346-4AA6-1389-037BE0695223}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SpotifySeek.Native.Tests", "tests\SpotifySeek.Native.Tests.csproj", "{0FE384AD-AB51-4C2D-B528-8EEB586084C3}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{1CF29BC9-E36E-4BB4-AB4B-03414EA4D2C3}.Debug|x64.ActiveCfg = Debug|x64
+		{1CF29BC9-E36E-4BB4-AB4B-03414EA4D2C3}.Debug|x64.Build.0 = Debug|x64
+		{1CF29BC9-E36E-4BB4-AB4B-03414EA4D2C3}.Release|x64.ActiveCfg = Release|x64
+		{1CF29BC9-E36E-4BB4-AB4B-03414EA4D2C3}.Release|x64.Build.0 = Release|x64
+		{6C679BD4-8E0F-430E-A5F1-1013C78C922E}.Debug|x64.ActiveCfg = Debug|x64
+		{6C679BD4-8E0F-430E-A5F1-1013C78C922E}.Debug|x64.Build.0 = Debug|x64
+		{6C679BD4-8E0F-430E-A5F1-1013C78C922E}.Release|x64.ActiveCfg = Release|x64
+		{6C679BD4-8E0F-430E-A5F1-1013C78C922E}.Release|x64.Build.0 = Release|x64
+		{0FE384AD-AB51-4C2D-B528-8EEB586084C3}.Debug|x64.ActiveCfg = Debug|x64
+		{0FE384AD-AB51-4C2D-B528-8EEB586084C3}.Debug|x64.Build.0 = Debug|x64
+		{0FE384AD-AB51-4C2D-B528-8EEB586084C3}.Release|x64.ActiveCfg = Release|x64
+		{0FE384AD-AB51-4C2D-B528-8EEB586084C3}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{1CF29BC9-E36E-4BB4-AB4B-03414EA4D2C3} = {2F2BA0B1-8447-348E-8DA4-622F0257D38B}
+		{6C679BD4-8E0F-430E-A5F1-1013C78C922E} = {FBF56CC3-7AE6-AD2D-3F14-7F97FD322CD6}
+		{0FE384AD-AB51-4C2D-B528-8EEB586084C3} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+	EndGlobalSection
+EndGlobal
