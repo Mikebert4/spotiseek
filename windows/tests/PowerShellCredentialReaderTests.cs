@@ -7,7 +7,7 @@ namespace SpotifySeek.Native.Tests;
 public sealed class PowerShellCredentialReaderTests
 {
     [TestMethod]
-    public async Task ReadsAllFourValuesFromSyntheticDpapiEncryptedSettings()
+    public async Task ReadsOnlyRequiredValuesFromSyntheticDpapiEncryptedSettings()
     {
         if (!OperatingSystem.IsWindows()) Assert.Inconclusive("PowerShell CLIXML encryption requires Windows DPAPI.");
         var root = Path.Combine(Path.GetTempPath(), $"SpotifySeek-credentials-test-{Guid.NewGuid():N}");
@@ -38,9 +38,9 @@ $values | Export-Clixml -LiteralPath $env:SPOTIFYSEEK_CREDENTIAL_FILE
             }
 
             var result = await new PowerShellCredentialReader().ReadAsync(settings);
-            Assert.AreEqual(4, result.Count);
+            Assert.AreEqual(3, result.Count);
             Assert.AreEqual("dummy-client-id", result["SPOTIFY_CLIENT_ID"]);
-            Assert.AreEqual("dummy-client-secret", result["SPOTIFY_CLIENT_SECRET"]);
+            Assert.IsFalse(result.ContainsKey("SPOTIFY_CLIENT_SECRET"));
             Assert.AreEqual("dummy-user", result["SLSK_USER"]);
             Assert.AreEqual("dummy-password", result["SLSK_PW"]);
         }

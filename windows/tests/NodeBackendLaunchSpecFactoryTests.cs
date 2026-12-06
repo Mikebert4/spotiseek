@@ -20,7 +20,8 @@ public sealed class NodeBackendLaunchSpecFactoryTests
                 new Dictionary<string, string?>
                 {
                     ["SystemRoot"] = "C:\\Windows", ["PATH"] = "C:\\Windows\\System32",
-                    ["UNRELATED_SECRET"] = "must-not-be-inherited"
+                    ["UNRELATED_SECRET"] = "must-not-be-inherited",
+                    ["SPOTIFY_CLIENT_ID"] = "ignored-host-client-id", ["SPOTIFY_CLIENT_SECRET"] = "ignored-host-secret"
                 }, pipe, root);
 
             Assert.AreEqual(Path.GetFullPath(root), spec.WorkingDirectory);
@@ -35,10 +36,13 @@ public sealed class NodeBackendLaunchSpecFactoryTests
             Assert.IsFalse(spec.Environment.ContainsKey("PORT"), "The supervised worker uses the named pipe.");
             Assert.IsFalse(spec.InheritEnvironment);
             Assert.IsFalse(spec.Environment.ContainsKey("UNRELATED_SECRET"));
-            foreach (var secret in secrets.Values)
+            foreach (var (name, value) in secrets)
             {
-                Assert.IsFalse(spec.Arguments.Any(argument => argument.Contains(secret!, StringComparison.Ordinal)));
-                Assert.IsTrue(spec.SensitiveValues.Contains(secret!));
+                var workerNeedsValue = name.StartsWith("SLSK_", StringComparison.Ordinal);
+                Assert.IsFalse(spec.Arguments.Any(argument => argument.Contains(value!, StringComparison.Ordinal)));
+                Assert.AreEqual(workerNeedsValue, spec.SensitiveValues.Contains(value!));
+                Assert.AreEqual(workerNeedsValue, spec.Environment.ContainsKey(name));
+                if (workerNeedsValue) Assert.AreEqual(value, spec.Environment[name]);
             }
         }
         finally { Directory.Delete(root, recursive: true); }

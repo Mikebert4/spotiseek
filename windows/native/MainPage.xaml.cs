@@ -15,6 +15,7 @@ public sealed partial class MainPage : Page
 {
     public event EventHandler? RetryRequested;
     public event EventHandler? SpotifyConnectRequested;
+    public event EventHandler? ConnectionSettingsRequested;
     public event Action<object?, SpotifyPlaylist>? PlaylistSelectionRequested;
     public event EventHandler? StartDownloadRequested;
     public event EventHandler? CancelDownloadRequested;
@@ -437,6 +438,7 @@ public sealed partial class MainPage : Page
         AppStatusInfoBar.Title = "Starting SpotifySeek";
         AppStatusInfoBar.Message = "Starting the supervised download engine.";
         WorkerStateText.Text = "Download engine: starting";
+        ConnectionSettingsStatus.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         RetryWorkerButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
     }
 
@@ -482,6 +484,30 @@ public sealed partial class MainPage : Page
                 break;
         }
     }
+
+    public void SetConnectionSetupRequired(string detail)
+    {
+        AppStatusInfoBar.Severity = InfoBarSeverity.Informational;
+        AppStatusInfoBar.Title = "Set up SpotifySeek";
+        AppStatusInfoBar.Message = detail;
+        WorkerStateText.Text = "Download engine: needs setup";
+        RetryWorkerButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+    }
+
+    public void SetConnectionSettingsAvailable()
+    {
+        ConnectionSettingsButton.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+        ConnectionSettingsButton.IsEnabled = true;
+    }
+
+    public void ShowConnectionSettingsStatus(string message)
+    {
+        ConnectionSettingsStatus.Text = message;
+        ConnectionSettingsStatus.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+    }
+
+    private void OnConnectionSettingsClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args) =>
+        ConnectionSettingsRequested?.Invoke(this, EventArgs.Empty);
 
     private void OnRetryWorkerClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args) =>
         RetryRequested?.Invoke(this, EventArgs.Empty);

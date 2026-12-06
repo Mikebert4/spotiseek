@@ -12,7 +12,7 @@ public interface ICredentialReader
 public sealed class PowerShellCredentialReader : ICredentialReader
 {
     public static readonly string[] RequiredNames =
-        ["SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SLSK_USER", "SLSK_PW"];
+        ["SPOTIFY_CLIENT_ID", "SLSK_USER", "SLSK_PW"];
 
     private const string ReadScript = @"
 $ErrorActionPreference = 'Stop'
@@ -20,7 +20,7 @@ try {
   Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
   $stored = Import-Clixml -LiteralPath $env:SPOTIFYSEEK_CREDENTIAL_FILE
   $values = [ordered]@{}
-  foreach ($name in @('SPOTIFY_CLIENT_ID','SPOTIFY_CLIENT_SECRET','SLSK_USER','SLSK_PW')) {
+  foreach ($name in @('SPOTIFY_CLIENT_ID','SLSK_USER','SLSK_PW')) {
     if ($stored[$name] -isnot [Security.SecureString]) { throw 'Missing encrypted setting.' }
     $values[$name] = ([PSCredential]::new('SpotifySeek', $stored[$name])).GetNetworkCredential().Password
   }

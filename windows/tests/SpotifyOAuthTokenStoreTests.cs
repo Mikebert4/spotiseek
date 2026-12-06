@@ -36,6 +36,12 @@ public sealed class SpotifyOAuthTokenStoreTests
             Assert.AreEqual(expected.Scope, loaded.Scope);
             Assert.AreEqual(expected.ExpiresAt, loaded.ExpiresAt);
 
+            Assert.IsNull(await store.LoadAsync(clientId: "fixture-client"));
+            await store.SaveAsync(expected, clientId: "fixture-client");
+            Assert.IsNull(await store.LoadAsync(clientId: "other-fixture-client"));
+            Assert.AreEqual(expected.AccessToken, (await store.LoadAsync(clientId: "fixture-client"))?.AccessToken);
+            Assert.IsTrue(File.Exists(tokenPath), "A client mismatch leaves the encrypted cache on disk.");
+
             await store.ClearAsync();
             Assert.IsNull(await store.LoadAsync());
             Assert.IsTrue(File.Exists(unrelated));

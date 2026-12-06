@@ -27,6 +27,7 @@ public sealed partial class MainWindow : Window
     private SpotifyWorkerApiClient _spotifyWorkerApiClient;
     private readonly SpotifyWorkerJobMonitor _spotifyWorkerJobMonitor = new();
     private readonly SpotifyOAuthTokenStore _spotifyTokenStore;
+    private readonly NativeConnectionSettingsStore _connectionSettingsStore;
     private readonly SpotifyNativePreferencesStore _nativePreferencesStore;
     private readonly SpotifyPlaylistRefreshGate _playlistRefreshGate = new();
     private bool _allowClose;
@@ -90,6 +91,7 @@ public sealed partial class MainWindow : Window
         _backendStartupCoordinator = app.BackendStartupCoordinator;
         _dataPaths = app.DataPaths;
         _spotifyTokenStore = new SpotifyOAuthTokenStore(_dataPaths.SpotifyToken);
+        _connectionSettingsStore = new(_dataPaths, app.CredentialReader);
         _nativePreferencesStore = new SpotifyNativePreferencesStore(_dataPaths.NativePreferences);
         _workerSupervisor.StateChanged += OnWorkerStateChanged;
         AppWindow.Closing += OnWindowClosing;
@@ -100,6 +102,7 @@ public sealed partial class MainWindow : Window
         if (RootFrame.Content is MainPage loadedPage)
         {
             loadedPage.RetryRequested += OnRetryRequested;
+            loadedPage.ConnectionSettingsRequested += OnConnectionSettingsRequested;
             loadedPage.SpotifyConnectRequested += OnSpotifyConnectRequested;
             loadedPage.PlaylistSelectionRequested += OnPlaylistSelectionRequested;
             loadedPage.StartDownloadRequested += OnStartDownloadRequested;
@@ -115,6 +118,11 @@ public sealed partial class MainWindow : Window
     private void OnRootFrameLoaded(object sender, RoutedEventArgs args)
     {
 #if DEBUG
+        if (ConnectionSetupSmokeActive)
+        {
+            QueueWorkerStartup();
+            return;
+        }
         if (Environment.GetCommandLineArgs().Contains("--smoke-test-supervised-worker", StringComparer.Ordinal))
         {
             _startupTask ??= RunSupervisedWorkerSmokeAsync();
@@ -141,12 +149,19 @@ public sealed partial class MainWindow : Window
 
     private void OnRetryRequested(object? sender, EventArgs args)
     {
+#if DEBUG
+        if (ConnectionSetupSmokeActive)
+        {
+            QueueWorkerStartup();
+            return;
+        }
+#endif
         if (!((App)Application.Current).SmokeTestWithoutBackend) QueueWorkerStartup();
     }
 
     private void QueueWorkerStartup()
     {
-        if (_isClosing || _startupTask is not null)
+        if (_isClosing || _startupTask is not null || _activeContentDialog is not null)
             return;
         if (RootFrame.Content is MainPage page)
             page.SetWorkerStarting();
@@ -161,19 +176,40 @@ public sealed partial class MainWindow : Window
         try
         {
 #if DEBUG
-            var runtime = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory, allowPathFallback: true);
-#else
-            var runtime = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory);
+            var fixtureDirectory = ConnectionSetupSmokeActive ? GetSyntheticWorkerDirectory() : null;
 #endif
             var app = (App)Application.Current;
             cancellationToken.ThrowIfCancellationRequested();
             _workerDataLease ??= _dataPaths.AcquireWorkerLease();
-            var credentials = await app.CredentialReader.ReadAsync(_dataPaths.EncryptedCredentials, cancellationToken);
-            _spotifyClientId = credentials["SPOTIFY_CLIENT_ID"];
+            try
+            {
+                _connectionSettings = await _connectionSettingsStore.LoadAsync(cancellationToken);
+            }
+            catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or KeyNotFoundException)
+            {
+                _connectionSettings = null;
+                if (RootFrame.Content is MainPage setupPage)
+                    setupPage.SetConnectionSetupRequired("The saved connection settings could not be read. Open Connection settings to re-enter them.");
+                return;
+            }
+
+            if (_connectionSettings is null)
+            {
+                if (RootFrame.Content is MainPage setupPage)
+                    setupPage.SetConnectionSetupRequired("Enter your Spotify Client ID and Soulseek sign-in to start the download engine.");
+                return;
+            }
+
+#if DEBUG
+            var runtime = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory, allowPathFallback: true);
+#else
+            var runtime = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory);
+#endif
+            _spotifyClientId = _connectionSettings.SpotifyClientId;
             var tokenCacheUnreadable = false;
             try
             {
-                _spotifyToken = await _spotifyTokenStore.LoadAsync(cancellationToken);
+                _spotifyToken = await _spotifyTokenStore.LoadAsync(cancellationToken, _spotifyClientId);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -200,8 +236,14 @@ public sealed partial class MainWindow : Window
             cancellationToken.ThrowIfCancellationRequested();
             var pipeSession = app.BeginWorkerPipeSession();
             _spotifyWorkerApiClient = new SpotifyWorkerApiClient(app.WorkerHttpClient);
-            await _backendStartupCoordinator.StartWithCredentialsAsync(runtime.NodeExecutable, runtime.WorkerDirectory,
-                credentials, pipeSession, _dataPaths.Root, cancellationToken, app.UseNativeMatchDecisions);
+            var credentials = _connectionSettings.GetWorkerCredentials();
+#if DEBUG
+            if (fixtureDirectory is not null)
+                await StartConnectionSetupFixtureAsync(runtime.NodeExecutable, fixtureDirectory, credentials, pipeSession, cancellationToken);
+            else
+#endif
+                await _backendStartupCoordinator.StartWithCredentialsAsync(runtime.NodeExecutable, runtime.WorkerDirectory,
+                    credentials, pipeSession, _dataPaths.Root, cancellationToken, app.UseNativeMatchDecisions);
             if (app.UseNativeMatchDecisions)
                 await StartNativeDecisionPumpAsync(app.WorkerHttpClient, cancellationToken);
         }
@@ -222,6 +264,8 @@ public sealed partial class MainWindow : Window
             _startupTask = null;
             _startupCancellation?.Dispose();
             _startupCancellation = null;
+            if (!_isClosing && _workerDataLease is not null && RootFrame.Content is MainPage settingsPage)
+                settingsPage.SetConnectionSettingsAvailable();
         }
     }
 
@@ -311,7 +355,7 @@ public sealed partial class MainWindow : Window
             timeout.CancelAfter(TimeSpan.FromMinutes(3));
             await CancelAndAwaitPlaylistLoadAsync();
             var token = await AuthorizeSpotifyAsync(timeout.Token);
-            await _spotifyTokenStore.SaveAsync(token, timeout.Token);
+            await _spotifyTokenStore.SaveAsync(token, timeout.Token, _spotifyClientId);
             _spotifyToken = token;
             _spotifyRequiresApproval = false;
             var playlists = await _spotifyWebApiClient.GetCurrentUserPlaylistsAsync(token.AccessToken, timeout.Token);
@@ -577,6 +621,7 @@ public sealed partial class MainWindow : Window
 
     private void OnReviewRequested(object? sender, SpotifyWorkerMatchReview review)
     {
+        if (_connectionSettingsTask is not null) return;
         _promptedReviewIds.Add(review.Id);
         _ = QueueReviewDialogAsync(review);
     }
@@ -661,7 +706,7 @@ public sealed partial class MainWindow : Window
     private async Task PromptNeedsCheckingAsync()
     {
         if (_isClosing) return;
-        if (_isPromptingReviewQueue || _reviewDialogTask is not null || _reviewPromptCoordinator.IsDialogOpen)
+        if (_connectionSettingsTask is not null || _isPromptingReviewQueue || _reviewDialogTask is not null || _reviewPromptCoordinator.IsDialogOpen)
         {
             _reviewPromptCoordinator.DeferPrompt();
             return;
@@ -694,7 +739,7 @@ public sealed partial class MainWindow : Window
         var revision = track.FileRevision;
         var options = (RootFrame.Content as MainPage)?.GetDownloadOptions();
         if (_isClosing || playlist is null || string.IsNullOrWhiteSpace(revision) || options is null ||
-            _optionsSaveTask is not null || _folderPickerOpen) return;
+            _optionsSaveTask is not null || _folderPickerOpen || _connectionSettingsTask is not null) return;
         if (!_reviewPromptCoordinator.TryBeginDialog())
         {
             if (RootFrame.Content is MainPage busyPage) busyPage.SetReviewFailure("Finish the open review first, then try reporting this version again.");
@@ -887,7 +932,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnChooseDownloadFolderRequested(object? sender, EventArgs args)
     {
-        if (_folderPickerOpen || _downloadTask is not null || _isClosing) return;
+        if (_folderPickerOpen || _downloadTask is not null || _connectionSettingsTask is not null || _isClosing) return;
         _folderPickerOpen = true;
         var page = RootFrame.Content as MainPage;
         page?.SetFolderSelectionEnabled(false);
@@ -997,7 +1042,7 @@ public sealed partial class MainWindow : Window
         }
         _spotifyToken = new SpotifyOAuthToken(refreshed.AccessToken, refreshed.RefreshToken ?? token.RefreshToken,
             refreshed.ExpiresAt, refreshed.TokenType, refreshed.Scope);
-        await _spotifyTokenStore.SaveAsync(_spotifyToken, cancellationToken);
+        await _spotifyTokenStore.SaveAsync(_spotifyToken, cancellationToken, _spotifyClientId);
         return _spotifyToken.AccessToken;
     }
 
@@ -1070,6 +1115,8 @@ public sealed partial class MainWindow : Window
                 await _downloadTask;
             if (_optionsSaveTask is not null)
                 await _optionsSaveTask;
+            if (_connectionSettingsTask is not null)
+                await _connectionSettingsTask;
             while (_followupTasks.Count > 0)
                 await Task.WhenAll(_followupTasks.ToArray());
             _allowClose = true;

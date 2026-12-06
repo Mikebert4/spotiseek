@@ -14,6 +14,15 @@ const fixtureRoot = resolveStateRoot();
 const settings = new DownloadSettings();
 settings.update({ parentFolder: fixtureRoot, parallelDownloads: 7 });
 const holdTransfer = process.argv.includes('--hold-transfer');
+const connectionSetup = process.argv.includes('--connection-setup');
+if (connectionSetup) {
+  if (!['fixture-user', 'fixture-updated'].includes(process.env.SLSK_USER) || process.env.SLSK_PW !== 'fixture-password' ||
+      'SPOTIFY_CLIENT_ID' in process.env || 'SPOTIFY_CLIENT_SECRET' in process.env) {
+    throw new Error('Synthetic worker received an unexpected connection environment.');
+  }
+  fs.writeFileSync(path.join(fixtureRoot, 'fixture-worker-settings.txt'),
+    process.env.SLSK_USER === 'fixture-updated' ? 'updated' : 'original');
+}
 const nativeQueries = process.env.SPOTIFYSEEK_SEARCH_DECISIONS === 'native' || process.argv.includes('--native-queries');
 const longBatch = process.argv.includes('--long-batch');
 if (nativeQueries && path.resolve(require('node:os').homedir()) !== fixtureRoot) {
@@ -52,7 +61,7 @@ if (nativeQueries && longBatch) {
     return inbox;
   };
 }
-if (holdTransfer) fs.writeFileSync(path.join(fixtureRoot, 'fixture-worker.pid'), String(process.pid));
+if (holdTransfer || connectionSetup) fs.writeFileSync(path.join(fixtureRoot, 'fixture-worker.pid'), String(process.pid));
 const listener = server.serveExpress(undefined, readWorkerPipeSession(process.env));
 if (nativeQueries && !holdTransfer) {
   const sendJson = require('express').response.json;
@@ -73,6 +82,6 @@ if (nativeQueries && !holdTransfer) {
 attachShutdownControl(process.stdin, {
   async shutdown() {
     await server.shutdown();
-    if (holdTransfer) fs.writeFileSync(path.join(fixtureRoot, 'fixture-shutdown.txt'), server.status.jobs[0]?.state ?? 'no job');
+    if (holdTransfer || connectionSetup) fs.writeFileSync(path.join(fixtureRoot, 'fixture-shutdown.txt'), server.status.jobs[0]?.state ?? 'no job');
   }
 });

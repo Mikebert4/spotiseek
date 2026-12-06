@@ -5,6 +5,40 @@ namespace SpotifySeek_Native;
 
 public sealed partial class MainWindow
 {
+    private static bool ConnectionSetupSmokeActive =>
+        Environment.GetCommandLineArgs().Contains("--smoke-test-connection-setup", StringComparer.Ordinal);
+
+    private string GetSyntheticWorkerDirectory()
+    {
+        const string prefix = "--fixture-worker=";
+        var runtime = Environment.GetCommandLineArgs().Single(arg => arg.StartsWith(prefix, StringComparison.Ordinal))[prefix.Length..];
+        if (!Path.IsPathFullyQualified(runtime) || !File.Exists(Path.Combine(runtime, "test", "fixtures", "private-pipe-worker.cjs")) ||
+            !File.Exists(Path.Combine(_dataPaths.Root, "fixture-data.txt")))
+            throw new InvalidOperationException("The worker smoke test requires an explicit runtime checkout and synthetic data folder.");
+        return runtime;
+    }
+
+    private Task StartConnectionSetupFixtureAsync(string node, string runtime, IReadOnlyDictionary<string, string> credentials,
+        SpotifyWorkerPipeSession pipe, CancellationToken cancellationToken)
+    {
+        var environment = GetSyntheticWorkerEnvironment();
+        var values = credentials.ToDictionary(pair => pair.Key, pair => (string?)pair.Value, StringComparer.Ordinal);
+        var spec = NodeBackendLaunchSpecFactory.Create(node, runtime, values, environment, pipe, _dataPaths.Root, nativeSearchDecisions: true) with
+        {
+            Arguments = new[] { "test/fixtures/private-pipe-worker.cjs", "--connection-setup" }
+        };
+        return _workerSupervisor.StartAsync(spec, cancellationToken);
+    }
+
+    private Dictionary<string, string?> GetSyntheticWorkerEnvironment() => new()
+    {
+        ["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot"),
+        ["TEMP"] = Path.GetTempPath(),
+        ["TMP"] = Path.GetTempPath(),
+        ["USERPROFILE"] = _dataPaths.Root,
+        ["HOME"] = _dataPaths.Root
+    };
+
     private async Task RunSupervisedWorkerSmokeAsync()
     {
         await Task.Yield();
@@ -12,11 +46,7 @@ public sealed partial class MainWindow
         var cancellationToken = _windowLifetime.Token;
         try
         {
-            var runtimeArgument = Environment.GetCommandLineArgs().Single(arg => arg.StartsWith("--fixture-worker=", StringComparison.Ordinal));
-            var runtime = runtimeArgument["--fixture-worker=".Length..];
-            if (!Path.IsPathFullyQualified(runtime) || !File.Exists(Path.Combine(runtime, "test", "fixtures", "private-pipe-worker.cjs")) ||
-                !File.Exists(Path.Combine(_dataPaths.Root, "fixture-data.txt")))
-                throw new InvalidOperationException("The worker smoke test requires an explicit runtime checkout and synthetic data folder.");
+            var runtime = GetSyntheticWorkerDirectory();
             _workerDataLease = _dataPaths.AcquireWorkerLease();
             var resolved = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory, allowPathFallback: true);
             var app = (App)Microsoft.UI.Xaml.Application.Current;
@@ -24,19 +54,10 @@ public sealed partial class MainWindow
             _spotifyWorkerApiClient = new SpotifyWorkerApiClient(app.WorkerHttpClient);
             var dummyCredentials = new Dictionary<string, string?>
             {
-                ["SPOTIFY_CLIENT_ID"] = "fixture Spotify client",
-                ["SPOTIFY_CLIENT_SECRET"] = "fixture Spotify secret",
                 ["SLSK_USER"] = "fixture user",
                 ["SLSK_PW"] = "fixture password"
             };
-            var environment = new Dictionary<string, string?>
-            {
-                ["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot"),
-                ["TEMP"] = Path.GetTempPath(),
-                ["TMP"] = Path.GetTempPath(),
-                ["USERPROFILE"] = _dataPaths.Root,
-                ["HOME"] = _dataPaths.Root
-            };
+            var environment = GetSyntheticWorkerEnvironment();
             var longBatch = Environment.GetCommandLineArgs().Contains("--fixture-long-batch", StringComparer.Ordinal);
             var workerArguments = new List<string> { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer" };
             if (longBatch && app.UseNativeMatchDecisions)

@@ -100,12 +100,6 @@ class Server {
     this.nativeLeaseTimer = null;
     this.queryTickets = null;
 
-    if (!CLIENT_ID || !CLIENT_SECRET) {
-      console.log(
-        `Set Spotify client ID and secret first. See the README for further information.`
-      );
-    }
-
     this.slsk = soulseekClient || new SoulseekWorkerClient(SLSK_USER, SLSK_PW, {
       transferJournal, workerData: { nativeSearchDecisions }
     });
@@ -119,6 +113,7 @@ class Server {
     let app = express();
 
     if (pipeSession) app.use(pipeSession.authorize);
+    else if (!CLIENT_ID || !CLIENT_SECRET) console.log("Set Spotify client ID and secret first. See the README for further information.");
     if (this.nativeSearchDecisions) {
       if (!pipeSession) throw new Error('Native search decisions require the private worker pipe.');
       app.use((req, res, next) => {

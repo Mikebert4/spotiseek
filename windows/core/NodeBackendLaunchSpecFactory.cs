@@ -4,7 +4,7 @@ namespace SpotifySeek.Native.Core;
 public static class NodeBackendLaunchSpecFactory
 {
     private static readonly string[] CredentialNames =
-    ["SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SLSK_USER", "SLSK_PW"];
+    ["SLSK_USER", "SLSK_PW"];
 
     private static readonly string[] HostEnvironmentNames =
     ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "PATH", "HOME"];

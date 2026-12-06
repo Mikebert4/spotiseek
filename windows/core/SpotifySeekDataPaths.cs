@@ -13,6 +13,7 @@ public sealed class SpotifySeekDataPaths
     public const string TrackMatchesName = "track-matches.json";
     public const string SearchPolicyName = "search-policy.json";
     public const string EncryptedCredentialsName = "settings.xml";
+    public const string NativeConnectionSettingsName = "native-connection.dat";
     public const string SpotifyTokenName = "spotify-token.dat";
     public const string NativePreferencesName = "native-preferences.json";
 
@@ -25,6 +26,7 @@ public sealed class SpotifySeekDataPaths
     public string TrackMatches => Path.Combine(Root, TrackMatchesName);
     public string SearchPolicy => Path.Combine(Root, SearchPolicyName);
     public string EncryptedCredentials => Path.Combine(Root, EncryptedCredentialsName);
+    public string NativeConnectionSettings => Path.Combine(Root, NativeConnectionSettingsName);
     public string SpotifyToken => Path.Combine(Root, SpotifyTokenName);
     public string NativePreferences => Path.Combine(Root, NativePreferencesName);
 

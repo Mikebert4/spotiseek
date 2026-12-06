@@ -25,7 +25,7 @@ public sealed class BackendStartupCoordinatorTests
             Assert.AreEqual(settings, credentialReader.LastPath);
             Assert.AreEqual(1, factory.StartCalls);
             Assert.IsTrue(supervisor.HasOwnedProcess);
-            Assert.AreEqual("dummy-client-secret", factory.LastSpec!.Environment["SPOTIFY_CLIENT_SECRET"]);
+            Assert.IsFalse(factory.LastSpec!.Environment.ContainsKey("SPOTIFY_CLIENT_SECRET"));
             Assert.IsFalse(factory.LastSpec.Environment.ContainsKey("UNRELATED_SECRET"));
             Assert.IsFalse(factory.LastSpec.Arguments.Contains("dummy-client-secret"));
             await supervisor.StopAsync();
@@ -66,7 +66,7 @@ public sealed class BackendStartupCoordinatorTests
         {
             await coordinator.StartWithCredentialsAsync(Path.Combine(root, "node.exe"), root, credentials, new SpotifyWorkerPipeSession(), root);
             Assert.AreEqual(1, factory.StartCalls);
-            Assert.AreEqual("dummy-client-secret", factory.LastSpec!.Environment["SPOTIFY_CLIENT_SECRET"]);
+            Assert.IsFalse(factory.LastSpec!.Environment.ContainsKey("SPOTIFY_CLIENT_SECRET"));
             await supervisor.StopAsync();
         }
         finally { Directory.Delete(root, recursive: true); }

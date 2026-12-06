@@ -63,6 +63,18 @@
                             AutomationProperties.AutomationId="WorkerStateStatus"
                             Text="Download engine: starting"
                             FontWeight="SemiBold" />
+                        <Button
+                            x:Name="ConnectionSettingsButton"
+                            AutomationProperties.AutomationId="ConnectionSettingsButton"
+                            Content="Connection settings"
+                            Visibility="Collapsed"
+                            Click="OnConnectionSettingsClick" />
+                        <TextBlock
+                            x:Name="ConnectionSettingsStatus"
+                            AutomationProperties.AutomationId="ConnectionSettingsStatus"
+                            AutomationProperties.LiveSetting="Polite"
+                            TextWrapping="Wrap"
+                            Visibility="Collapsed" />
                     </StackPanel>
                 </Border>
 
