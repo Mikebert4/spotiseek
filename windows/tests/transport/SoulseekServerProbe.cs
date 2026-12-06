@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -11,7 +10,6 @@ internal static class SoulseekServerProbe
 {
     private const uint LoginCode = 1;
     private const uint FileSearchCode = 26;
-    private const int MaximumReplyBytes = 1024 * 1024;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
     public static async Task<bool> SendSearchAfterLoginAsync(
@@ -91,14 +89,7 @@ internal static class SoulseekServerProbe
 
     internal static async Task<bool> ReadLoginResultAsync(Stream wire, CancellationToken cancellationToken)
     {
-        var header = new byte[sizeof(uint)];
-        await wire.ReadExactlyAsync(header, cancellationToken);
-        var length = BinaryPrimitives.ReadUInt32LittleEndian(header);
-        if (length < sizeof(uint) + sizeof(byte) || length > MaximumReplyBytes)
-            throw new InvalidDataException("The server sent an invalid frame length.");
-
-        var body = new byte[(int)length];
-        await wire.ReadExactlyAsync(body, cancellationToken);
+        var body = await SoulseekFrameReader.ReadAsync(wire, sizeof(uint) + sizeof(byte), cancellationToken);
         using var reader = new BinaryReader(new MemoryStream(body, writable: false), Utf8);
         if (reader.ReadUInt32() != LoginCode)
             throw new InvalidDataException("The server sent an unexpected message before login.");
