@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace SpotifySeek.Native.Core;
 
-/// <summary>Owns per-transfer match decisions for one supervised worker pipe session.</summary>
+/// <summary>Owns batch admission and per-transfer match decisions for one supervised worker pipe session.</summary>
 public sealed class SpotifyNativeDecisionPump(HttpClient client, TimeSpan? pollInterval = null)
 {
     private readonly TimeSpan _pollInterval = pollInterval ?? TimeSpan.FromMilliseconds(300);
@@ -18,6 +18,7 @@ public sealed class SpotifyNativeDecisionPump(HttpClient client, TimeSpan? pollI
         var active = new Dictionary<string, DecisionWork>(StringComparer.Ordinal);
         var retired = new List<DecisionWork>();
         var prior = new ConcurrentDictionary<long, SpotifyTrackSearchContext>();
+        SpotifyNativeBatchPlan[] batchPlans = [];
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -26,7 +27,9 @@ public sealed class SpotifyNativeDecisionPump(HttpClient client, TimeSpan? pollI
                 {
                     var progress = active.Values.Select(item => new { item.Id, Progress = item.Progress })
                         .Where(item => item.Progress is not null).ToArray();
-                    var inbox = await PollAsync(progress, cancellationToken).ConfigureAwait(false);
+                    var inbox = await PollAsync(progress, batchPlans, cancellationToken).ConfigureAwait(false);
+                    batchPlans = inbox.Batches.Select(batch => SpotifyNativeBatchPlanner.Plan(batch, inbox.QueuedSearches))
+                        .OfType<SpotifyNativeBatchPlan>().ToArray();
                     _ready.TrySetResult();
                     var pending = inbox.Requests.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
                     foreach (var item in active.Values.Where(item => !pending.Contains(item.Id)).ToArray())
@@ -115,16 +118,20 @@ public sealed class SpotifyNativeDecisionPump(HttpClient client, TimeSpan? pollI
         }
     }
 
-    private async Task<DecisionInbox> PollAsync(object progress, CancellationToken cancellationToken)
+    private async Task<DecisionInbox> PollAsync(object progress, SpotifyNativeBatchPlan[] batchPlans, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(4));
         using var reply = await client.PostAsJsonAsync(
-            new Uri(SpotifyWorkerApiClient.WorkerRoot, "native-decisions/poll"), new { progress }, timeout.Token).ConfigureAwait(false);
+            new Uri(SpotifyWorkerApiClient.WorkerRoot, "native-decisions/poll"), new { progress, batchPlans }, timeout.Token).ConfigureAwait(false);
         reply.EnsureSuccessStatusCode();
         var result = await reply.Content.ReadFromJsonAsync<DecisionInbox>(cancellationToken: timeout.Token).ConfigureAwait(false);
-        if (result?.Requests is null || result.Transfers is null || result.Requests.Length > 20 || result.Transfers.Length > 20
-            || result.Requests.Any(item => item is null || !Guid.TryParseExact(item.Id, "N", out _)))
+        if (result?.Requests is null || result.Transfers is null || result.Batches is null || result.QueuedSearches < 0
+            || result.Requests.Length > 20 || result.Transfers.Length > 20 || result.Batches.Length > 20
+            || result.Requests.Any(item => item is null || !Guid.TryParseExact(item.Id, "N", out _))
+            || result.Batches.Any(item => item is null || !Guid.TryParseExact(item.Id, "N", out _)
+                || item.Maximum is < 1 or > 20 || item.Active < 0 || item.Active > item.Maximum
+                || item.Next < item.Active || item.Total < item.Next))
             throw new JsonException("The worker returned an invalid decision inbox.");
         return result;
     }
@@ -150,7 +157,7 @@ public sealed class SpotifyNativeDecisionPump(HttpClient client, TimeSpan? pollI
         public void Dispose() => _token.Dispose();
     }
 
-    private sealed record DecisionInbox(long[] Transfers, DecisionRequest[] Requests);
+    private sealed record DecisionInbox(long[] Transfers, DecisionRequest[] Requests, SpotifyNativeBatchSnapshot[] Batches, int QueuedSearches);
     private sealed record DecisionRequest(
         string Id, long TransferId, SpotifyTrackMetadata Track, string Preference, TrackMatchFeedback? Feedback,
         string[]? ExcludedPeers, string[]? BusySources, SpotifyTrackSearchError? LastError, bool ForceFresh,

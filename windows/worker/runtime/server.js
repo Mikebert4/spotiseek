@@ -34,6 +34,8 @@ const SCOPE =
 const STATE_KEY = "spotify-auth-state";
 const CLIENT_URL_KEY = "spotify-client-url";
 const EXISTING_ACTIONS = ["copy", "skip", "download"];
+const maxNativeBatches = 20;
+const decisionId = /^[a-f0-9]{32}$/;
 function validTrack(track) {
   return track && [track.uri, track.artist, track.title].every(value => typeof value === "string" && value.trim() && value.length <= 1000)
     && ['displayArtist', 'displayTitle', 'album'].every(key => track[key] === undefined || (typeof track[key] === 'string' && track[key].length <= 1000))
@@ -92,6 +94,8 @@ class Server {
     this.shutdownPromise = null;
     this.nativeSearchDecisions = nativeSearchDecisions;
     this.nativeDecisionPollAt = 0;
+    this.nativeBatchPasses = new Map();
+    this.nativeLeaseTimer = null;
     this.queryTickets = null;
 
     if (!CLIENT_ID || !CLIENT_SECRET) {
@@ -116,9 +120,10 @@ class Server {
     if (this.nativeSearchDecisions) {
       if (!pipeSession) throw new Error('Native search decisions require the private worker pipe.');
       app.use((req, res, next) => {
-        if (req.method === 'POST' && /^\/(?:download|tracks\/wrong-version|matches\/[^/]+\/(?:approve|reject))$/.test(req.path) &&
-            Date.now() - this.nativeDecisionPollAt > 5000)
-          return res.status(409).json({ error: 'The native search decision service is not ready.' });
+        if (req.method === 'POST' && /^\/(?:download|tracks\/wrong-version|matches\/[^/]+\/(?:approve|reject))$/.test(req.path)) {
+          const error = this.nativeWorkError();
+          if (error) return res.status(409).json({ error });
+        }
         return next();
       });
     }
@@ -130,12 +135,19 @@ class Server {
 
     if (this.nativeSearchDecisions) {
       app.post('/native-decisions/poll', (req, res) => {
-        const progress = req.body?.progress;
+        if (this.shuttingDown) return res.status(503).json({ error: 'The worker is stopping.' });
+        const { progress, batchPlans } = req.body || {};
         if (!Array.isArray(progress) || progress.length > 20 ||
-            progress.some(item => !/^[a-f0-9]{32}$/.test(item?.id) || item?.progress?.state !== 'searching'))
+            progress.some(item => !decisionId.test(item?.id) || item?.progress?.state !== 'searching') ||
+            !Array.isArray(batchPlans) || batchPlans.length > maxNativeBatches ||
+            batchPlans.some(plan => !decisionId.test(plan?.id) || !Number.isSafeInteger(plan?.from) || plan.from < 0 ||
+              !Number.isInteger(plan.count) || plan.count < 1 || plan.count > 20 ||
+              !Number.isInteger(plan.limit) || plan.limit < plan.count || plan.limit > 20))
           return res.status(400).json({ error: 'Invalid native decision status.' });
-        this.nativeDecisionPollAt = Date.now();
-        return res.json(this.slsk.nativeDecisions(progress));
+        this.renewNativeLease();
+        for (const plan of batchPlans) this.nativeBatchPasses.get(plan.id)?.applyPlan?.(plan);
+        const batches = [...this.nativeBatchPasses].map(([id, runner]) => ({ id, ...runner.snapshot() }));
+        return res.json({ ...this.slsk.nativeDecisions(progress), batches, queuedSearches: this.queuedSearches() });
       });
       app.put('/native-decisions/:id', (req, res) => {
         return this.slsk.answerNativeDecision(req.params.id, req.body)
@@ -300,6 +312,8 @@ class Server {
     });
 
     const handleDownload = async (req, res, followup = null) => {
+      const admissionError = this.nativeWorkError();
+      if (admissionError) return res.status(409).json({ error: admissionError });
       if (!Array.isArray(req.body.tracks)) {
         return res.status(400).json("The download request must include a list of tracks.");
       }
@@ -340,16 +354,14 @@ class Server {
       controller.finished = new Promise(resolve => { controller.finish = resolve; });
       job.requestedParallelDownloads = parallelDownloads;
       const adaptiveLimit = () => {
-        const worker = this.slsk.getStatus ? this.slsk.getStatus() : {};
-        const searches = worker.searches || {};
-        const queued = Number(searches.queued) || 0;
+        const queued = this.queuedSearches();
         // The shared search queue controls network pacing independently of
         // transfer capacity. Apply backpressure when its backlog grows.
         if (queued >= 12) return Math.min(parallelDownloads, 8);
         if (queued >= 6) return Math.min(parallelDownloads, 10);
         return parallelDownloads;
       };
-      job.parallelDownloads = adaptiveLimit();
+      job.parallelDownloads = this.nativeSearchDecisions ? parallelDownloads : adaptiveLimit();
       if (followup) job.followup = true;
       job.settingsRevision = this.downloadSettings.data.revision;
       const signal = controller.signal;
@@ -361,12 +373,12 @@ class Server {
       } });
       res.json({ message: clientMsg, job });
 
-      const processTracks = async (items, batchRunner, rowIndexes = items.map((_, index) => index)) => batchRunner.run(async (track, index) => {
+      const processTrack = batchRunner => async (track, index, rowIndex) => {
           if (signal.aborted) return;
           let uri = track.uri;
           let artist = track.artist;
           let title = track.title;
-          const row = job.tracks[rowIndexes[index]];
+          const row = job.tracks[rowIndex];
           const transfer = new AbortController();
           const cancelTransfer = () => transfer.abort();
           signal.addEventListener("abort", cancelTransfer, { once: true });
@@ -403,13 +415,16 @@ class Server {
                 if (completed.status === 'needs review') {
                   const saved = this.matchMemory.addReview({ track: { uri, artist, title, displayArtist: row.artist, displayTitle: row.title,
                     artists: track.artists || [], durationMs: track.durationMs || 0, album: track.album || '' },
-                    playlistId: job.playlistId, playlistName: job.playlistName, preference: fileTypePreference, directory: downloadDirectory }, completed.candidates);
+                    playlistId: job.playlistId, playlistName: job.playlistName, preference: fileTypePreference, directory: downloadDirectory },
+                    completed.candidates, followup?.pendingApprovalId);
                   completed.reviewId = saved.id;
                 } else {
                   this.downloadHistory.record(uri, fileTypePreference, completed.path, { source: completed.source, match: completed.match });
                   if (followup && followup.approvedSource && completed.source && sourceKey(completed.source) === sourceKey(followup.approvedSource)) this.matchMemory.remember(uri, completed.source, true);
                 }
               }
+              if (followup?.pendingApprovalId && completed.status !== 'needs review')
+                this.matchMemory.removeReview(followup.pendingApprovalId);
               return completed;
             });
             const result = await abortable(work, trackSignal);
@@ -433,7 +448,16 @@ class Server {
             signal.removeEventListener("abort", cancelTransfer);
             controller.active.delete(row.id);
           }
-        });
+        };
+      const processTracks = async (items, batchRunner, rowIndexes = items.map((_, index) => index)) => {
+        const passId = crypto.randomUUID().replaceAll('-', '');
+        if (this.nativeSearchDecisions) this.nativeBatchPasses.set(passId, batchRunner);
+        try {
+          const action = processTrack(batchRunner);
+          await batchRunner.run((track, index) => action(track, index, rowIndexes[index]),
+            { waitForNativePlan: this.nativeSearchDecisions });
+        } finally { this.nativeBatchPasses.delete(passId); }
+      };
       try {
         await processTracks(req.body.tracks, runner);
         if (!signal.aborted) {
@@ -470,10 +494,11 @@ class Server {
       if (this.skippedSongs.has(context.track.uri)) return res.status(409).json({ error: 'Unskip this song before downloading it.' });
       this.matchActions.add(key);
       try {
-        if (context.reviewId) this.matchMemory.removeReview(context.reviewId);
+        const pendingApprovalId = this.nativeSearchDecisions && approvedSource ? context.reviewId : undefined;
+        if (context.reviewId && !pendingApprovalId) this.matchMemory.removeReview(context.reviewId);
         await handleDownload({ body: { tracks: [context.track], playlistId: context.playlistId, playlistName: context.playlistName,
           fileTypePreference: context.preference, existingAction: 'download', parallelDownloads: 1 } }, res,
-          { directory: context.directory, approvedSource });
+          { directory: context.directory, approvedSource, pendingApprovalId });
       } finally { this.matchActions.delete(key); }
     };
     app.post('/matches/:id/approve', localOnly, async (req, res) => {
@@ -513,6 +538,8 @@ class Server {
             if (expectedFileRevision !== `${before.size}:${before.mtimeMs}`) throw Object.assign(new Error('The local file has changed since this row was loaded. Refresh the song list before flagging it.'), { status: 409 });
             const hash = await digest(found.path), after = fs.statSync(found.path);
             if (this.shuttingDown) throw Object.assign(new Error('The download engine is stopping. The existing version was kept.'), { status: 409 });
+            const admissionError = this.nativeWorkError();
+            if (admissionError) throw Object.assign(new Error(admissionError), { status: 409 });
             if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) throw new Error('The file changed while it was being checked. It has been left in place.');
             const folder = path.join(directory, 'Rejected versions', `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`);
             fs.mkdirSync(folder, { recursive: true }); archived = path.join(folder, path.basename(found.path));
@@ -569,6 +596,7 @@ class Server {
   async shutdown() {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;
+    clearTimeout(this.nativeLeaseTimer);
     this.queryTickets?.close();
     this.shutdownPromise = (async () => {
       const active = [...this.jobControls.entries()];
@@ -591,6 +619,32 @@ class Server {
       if (failed) throw failed.reason;
     })();
     return this.shutdownPromise;
+  }
+
+  queuedSearches() {
+    const queued = this.slsk.getStatus?.()?.searches?.queued;
+    return Number.isSafeInteger(queued) && queued > 0 ? queued : 0;
+  }
+
+  nativeWorkError() {
+    if (!this.nativeSearchDecisions) return null;
+    if (this.shuttingDown || Date.now() - this.nativeDecisionPollAt > 5000)
+      return 'The native search decision service is not ready.';
+    if (this.jobControls.size >= maxNativeBatches)
+      return 'Too many batches are active. Wait for one to finish before starting another.';
+    return null;
+  }
+
+  renewNativeLease() {
+    this.nativeDecisionPollAt = Date.now();
+    clearTimeout(this.nativeLeaseTimer);
+    this.nativeLeaseTimer = setTimeout(() => {
+      for (const [jobId, controller] of this.jobControls) {
+        if (controller.signal.aborted) continue;
+        this.status.log('warn', 'The native scheduler stopped responding. Cancelling this batch.', jobId);
+        controller.abort();
+      }
+    }, 15000).unref();
   }
 
   // Exchanges authorization code for access token, as outlined here:

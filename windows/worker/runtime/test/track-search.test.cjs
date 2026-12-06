@@ -149,6 +149,30 @@ test('duration and bitrate survive the actual installed protocol parser without 
   assert.equal(enrich({ ...publicResult, size: 1 }).duration, undefined); assert.deepEqual(fs.readFileSync(dependencyFile), before);
 });
 
+test('only the review being followed up can be replaced, and a failed save keeps it intact', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spotifyseek-review-replacement-'));
+  const filename = path.join(root, 'memory.json');
+  try {
+    const memory = new MatchMemory(filename);
+    const context = { track: { ...track, uri: 'replacement-fixture' }, preference: '.mp3', directory: root };
+    const original = memory.addReview(context, [{ source: source(), score: 81 }]);
+    const candidates = [{ source: source(), score: 87 }];
+    assert.equal(memory.addReview(context, candidates, 'stale-review').id, original.id);
+    const save = memory.save.bind(memory);
+    memory.save = () => { throw new Error('Synthetic persistence failure'); };
+    assert.throws(() => memory.addReview(context, candidates, original.id), /Synthetic persistence failure/);
+    assert.equal(memory.reviews()[0].id, original.id);
+    assert.equal(new MatchMemory(filename).reviews()[0].id, original.id);
+    memory.save = save;
+    const replaced = memory.addReview(context, candidates, original.id);
+    assert.notEqual(replaced.id, original.id);
+    assert.deepEqual(new MatchMemory(filename).reviews().map(review => review.id), [replaced.id]);
+  } finally {
+    if (fs.existsSync(filename)) fs.unlinkSync(filename);
+    fs.rmdirSync(root);
+  }
+});
+
 test('a failed decision save keeps the original in-memory feedback and review queue', () => {
   const memory = new MatchMemory(path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'spotifyseek-save-failure-')), 'memory.json'));
   const review = memory.addReview({ track: { ...track, uri: 'uri' }, preference: '.mp3', directory: 'fixture' }, [{ source: source(), score: 85 }]);

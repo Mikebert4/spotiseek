@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -41,7 +42,7 @@ public sealed class SpotifyWorkerPipeSessionTests
         start.Environment["USERPROFILE"] = root.FullName;
         start.Environment["HOME"] = root.FullName;
         session.ConfigureChild(start.Environment, new List<string>());
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(50));
         using var client = session.CreateClient();
         Assert.AreEqual(Timeout.InfiniteTimeSpan, client.Timeout, "Long file mutations use caller cancellation instead of an HTTP timeout.");
         using var readiness = new HttpWorkerReadinessProbe(client);
@@ -133,6 +134,7 @@ public sealed class SpotifyWorkerPipeSessionTests
                 Assert.AreEqual(1, sent.Count(query => query == duplicate.Query));
                 Assert.IsFalse(sent.Contains("fixture must never send"));
 
+                await CheckNativeAdmissionAsync(api, client, root.FullName, deadline.Token);
                 await CheckNativeTransferDecisionsAsync(api, client, root.FullName, queryBroker, deadline.Token);
             }
             else
@@ -165,10 +167,103 @@ public sealed class SpotifyWorkerPipeSessionTests
         }
     }
 
+    private static async Task CheckNativeAdmissionAsync(SpotifyWorkerApiClient api, HttpClient client, string root, CancellationToken token)
+    {
+        async Task<JsonElement> Poll(params SpotifyNativeBatchPlan[] plans) => (await PollDecisionsAsync(client, token, plans)).GetProperty("batches");
+
+        Assert.AreEqual(0, (await Poll()).GetArrayLength());
+        var playlist = new SpotifyPlaylist("admission-fixture", "Admission fixture", "", false, 3);
+        var directory = Path.Combine(root, "Admission fixture [admission-fixture]");
+        Directory.CreateDirectory(directory);
+        var tracks = Enumerable.Range(1, 3).Select(index => new SpotifyPlaylistTrack(
+            "spotify:track:admission" + index, "Fixture", "Admission " + index, "", 180_000)).ToArray();
+        foreach (var track in tracks)
+            File.WriteAllText(Path.Combine(directory, $"Fixture - {track.Title}.mp3"), "synthetic preserved bytes");
+        var batch = await api.StartDownloadAsync(playlist, tracks, ".mp3", 1, cancellationToken: token);
+        var snapshot = (await Poll())[0];
+        var pass = snapshot.GetProperty("id").GetString()!;
+        Assert.AreEqual(0, snapshot.GetProperty("next").GetInt32());
+        Assert.AreEqual(0, (await api.GetJobAsync(batch.Id, token))?.Processed);
+
+        var grant = new SpotifyNativeBatchPlan(pass, 0, 1, 1);
+        var tooLarge = grant with { Count = 2, Limit = 2 };
+        Assert.AreEqual(0, (await Poll(tooLarge))[0].GetProperty("next").GetInt32(), "The hard track limit applies to the native driver.");
+        Assert.AreEqual(1, (await Poll(grant))[0].GetProperty("next").GetInt32());
+        Assert.AreEqual(1, (await Poll(grant))[0].GetProperty("next").GetInt32(), "A replay cannot admit the next song.");
+
+        var monitor = new SpotifyWorkerJobMonitor(TimeSpan.FromMilliseconds(80));
+        var expired = await monitor.WaitForCompletionAsync(batch, api.GetJobAsync, cancellationToken: token);
+        Assert.AreEqual("cancelled", expired.State);
+        Assert.AreEqual(1, expired.Processed);
+        Assert.AreEqual("exists", expired.Tracks[0].State);
+        Assert.IsTrue(expired.Tracks.Skip(1).All(track => track.State == "cancelled"));
+        Assert.AreEqual(0, (await Poll(grant with { From = 1 })).GetArrayLength());
+        Assert.AreEqual("synthetic preserved bytes", File.ReadAllText(Path.Combine(directory, "Fixture - Admission 1.mp3")));
+
+        // Return synthetic decisions in reverse order so only the retryable row belongs to the next pass.
+        var retries = await api.StartDownloadAsync(playlist with { Id = "retry-fixture" }, tracks[..2], ".mp3", 2,
+            existingAction: "download", cancellationToken: token);
+        var firstPass = (await Poll())[0].GetProperty("id").GetString()!;
+        await Poll(new SpotifyNativeBatchPlan(firstPass, 0, 2, 2));
+        var requests = await WaitForNativeRequestsAsync(client, 2, token);
+        string Title(JsonElement request) => request.GetProperty("track").GetProperty("title").GetString()!;
+        await FailNativeDecisionAsync(client, requests.Single(request => Title(request) == tracks[1].Title), "NOT_FOUND", token);
+        await FailNativeDecisionAsync(client, requests.Single(request => Title(request) == tracks[0].Title), "PEERS_BUSY", token);
+        JsonElement retry;
+        while (true)
+        {
+            var passes = await Poll(new SpotifyNativeBatchPlan(firstPass, 0, 1, 2));
+            if (passes.GetArrayLength() == 1 && passes[0].GetProperty("id").GetString() != firstPass)
+            {
+                retry = passes[0];
+                break;
+            }
+            await Task.Delay(20, token);
+        }
+        Assert.AreEqual(1, retry.GetProperty("total").GetInt32());
+        Assert.AreEqual(0, retry.GetProperty("next").GetInt32(), "A grant for the initial pass cannot admit a retry.");
+        await Poll(new SpotifyNativeBatchPlan(retry.GetProperty("id").GetString()!, 0, 1, 2));
+        var retained = (await WaitForNativeRequestsAsync(client, 1, token)).Single();
+        Assert.AreEqual(tracks[0].Title, Title(retained));
+        await FailNativeDecisionAsync(client, retained, "NOT_FOUND", token);
+        Assert.AreEqual("completed", (await monitor.WaitForCompletionAsync(retries, api.GetJobAsync, cancellationToken: token)).State);
+    }
+
+    private static async Task<JsonElement> PollDecisionsAsync(HttpClient client, CancellationToken token, params SpotifyNativeBatchPlan[] plans)
+    {
+        using var reply = await client.PostAsJsonAsync(new Uri(SpotifyWorkerApiClient.WorkerRoot, "native-decisions/poll"),
+            new { progress = Array.Empty<object>(), batchPlans = plans }, token);
+        reply.EnsureSuccessStatusCode();
+        return await reply.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: token);
+    }
+
+    private static async Task<JsonElement[]> WaitForNativeRequestsAsync(HttpClient client, int count, CancellationToken token)
+    {
+        var waiting = Stopwatch.StartNew();
+        var observed = 0;
+        while (waiting.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            var requests = (await PollDecisionsAsync(client, token)).GetProperty("requests");
+            observed = requests.GetArrayLength();
+            if (observed == count) return requests.EnumerateArray().ToArray();
+            await Task.Delay(20, token);
+        }
+        throw new TimeoutException($"Expected {count} match decisions after granting admission. The last poll reported {observed}.");
+    }
+
+    private static async Task FailNativeDecisionAsync(HttpClient client, JsonElement request, string code, CancellationToken token)
+    {
+        var id = request.GetProperty("id").GetString();
+        using var reply = await client.PutAsJsonAsync(new Uri(SpotifyWorkerApiClient.WorkerRoot, $"native-decisions/{id}"),
+            new { kind = "failed", code, message = "Synthetic decision" }, token);
+        Assert.AreEqual(HttpStatusCode.NoContent, reply.StatusCode);
+    }
+
     private static async Task CheckNativeTransferDecisionsAsync(
         SpotifyWorkerApiClient api, HttpClient client, string root, SpotifyWorkerQueryBroker queryBroker, CancellationToken token)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var resumedLifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pump = new SpotifyNativeDecisionPump(client, TimeSpan.FromMilliseconds(35));
         var pumpTask = pump.RunAsync(lifetime.Token);
         try
@@ -209,6 +304,33 @@ public sealed class SpotifyWorkerPipeSessionTests
                 Assert.AreEqual(1, saved.RootElement.GetProperty("version").GetInt32());
                 Assert.AreEqual(review.Id, saved.RootElement.GetProperty("reviews")[0].GetProperty("id").GetString());
             }
+
+            lifetime.Cancel();
+            await pumpTask;
+            var interrupted = await api.ApproveReviewAsync(review.Id, review.Candidates.Single().Id, token);
+            Assert.AreEqual(review.Id, (await api.GetOverviewAsync(token)).Reviews.Single().Id);
+            await api.CancelAsync(interrupted.Id, token);
+            Assert.AreEqual("cancelled", (await monitor.WaitForCompletionAsync(interrupted, api.GetJobAsync, cancellationToken: token)).State);
+            Assert.AreEqual(review.Id, (await api.GetOverviewAsync(token)).Reviews.Single().Id,
+                "Cancellation before native admission must preserve the pending review.");
+
+            var missing = await api.ApproveReviewAsync(review.Id, review.Candidates.Single().Id, token);
+            var approvalPass = (await PollDecisionsAsync(client, token)).GetProperty("batches")[0].GetProperty("id").GetString()!;
+            await PollDecisionsAsync(client, token, new SpotifyNativeBatchPlan(approvalPass, 0, 1, 1));
+            var missingRequest = (await WaitForNativeRequestsAsync(client, 1, token)).Single();
+            Assert.AreEqual("Massive Attack - Teardropx.mp3",
+                missingRequest.GetProperty("approvedSource").GetProperty("file").GetString());
+            await FailNativeDecisionAsync(client, missingRequest, "NOT_FOUND", token);
+            var missingResult = await monitor.WaitForCompletionAsync(missing, api.GetJobAsync, cancellationToken: token);
+            Assert.AreEqual("not_found", missingResult.Tracks.Single().State);
+            Assert.IsFalse(File.Exists(Path.Combine(outputFolder, "Massive Attack - Teardrop.mp3")));
+            var stillPending = (await api.GetOverviewAsync(token)).Reviews.Single();
+            Assert.AreEqual(review.Id, stillPending.Id, "An unavailable approved source must leave the review available.");
+            Assert.AreEqual(review.Candidates.Single().Id, stillPending.Candidates.Single().Id);
+
+            pump = new SpotifyNativeDecisionPump(client, TimeSpan.FromMilliseconds(35));
+            pumpTask = pump.RunAsync(resumedLifetime.Token);
+            await pump.Ready.WaitAsync(token);
 
             var approved = await api.ApproveReviewAsync(review.Id, review.Candidates.Single().Id, token);
             var afterApproval = await monitor.WaitForCompletionAsync(approved, api.GetJobAsync, cancellationToken: token);
@@ -263,6 +385,7 @@ public sealed class SpotifyWorkerPipeSessionTests
         finally
         {
             lifetime.Cancel();
+            resumedLifetime.Cancel();
             await pumpTask;
         }
     }

@@ -30,13 +30,15 @@ class MatchMemory {
     this.data = { ...previous, tracks: { ...previous.tracks, [uri]: next } };
     try { this.save(); } catch (error) { this.data = previous; throw error; }
   }
-  addReview(context, candidates) {
+  addReview(context, candidates, replaceId) {
     const existing = this.data.reviews.find(item => item.track.uri === context.track.uri && item.preference === context.preference && item.directory === context.directory);
-    if (existing) return existing;
+    if (existing && existing.id !== replaceId) return existing;
     const review = { ...context, id: crypto.randomUUID(), createdAt: new Date().toISOString(),
       candidates: candidates.slice(0, 3).map(item => ({ id: crypto.randomUUID(), source: item.source, score: item.score, reason: item.reason, query: item.query })) };
     const previous = this.data;
-    this.data = { ...previous, reviews: [...previous.reviews, review] };
+    this.data = { ...previous, reviews: existing
+      ? previous.reviews.map(item => item.id === replaceId ? review : item)
+      : [...previous.reviews, review] };
     try { this.save(); } catch (error) { this.data = previous; throw error; }
     return review;
   }
