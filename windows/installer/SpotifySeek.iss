@@ -2,10 +2,21 @@
 #define AppPublisher "Mikebert4"
 #define AppExeName "SpotifySeek.Native.exe"
 
+#if defined(InstallerSmokeBadRuntime) && !defined(InstallerSmokeTest)
+  #error A rejection fixture must use the isolated installer identity.
+#endif
+#if !defined(VCRedistUrl) || !defined(WindowsAppRuntimeUrl) || !defined(DotNetDesktopRuntimeUrl) || !defined(VCRedistSHA256) || !defined(WindowsAppRuntimeSHA256) || !defined(DotNetDesktopRuntimeSHA256)
+  #error Run windows\build-installer.ps1 to verify the runtime URLs and hashes before compiling Setup.
+#endif
+
 #ifdef InstallerSmokeTest
   #define AppName "SpotifySeek Installer Smoke"
   #define AppIdLine "AppId={{CC02D26A-D7F4-4C3A-8A1D-56B902CFD562}"
-  #define OutputBaseName "SpotifySeek-Installer-Smoke-x64"
+  #ifdef InstallerSmokeBadRuntime
+    #define OutputBaseName "SpotifySeek-Installer-Reject-" + InstallerSmokeBadRuntime + "-x64"
+  #else
+    #define OutputBaseName "SpotifySeek-Installer-Smoke-x64"
+  #endif
 #else
   #define AppName "SpotifySeek"
   #define AppIdLine "AppId={{B0715431-0954-492A-9F8D-1A5347BFA93B}"
@@ -24,17 +35,8 @@
 #ifndef VCRedistRevision
   #define VCRedistRevision 0
 #endif
-#ifndef VCRedistSHA256
-  #define VCRedistSHA256 "0000000000000000000000000000000000000000000000000000000000000000"
-#endif
-#ifndef WindowsAppRuntimeSHA256
-  #define WindowsAppRuntimeSHA256 "0000000000000000000000000000000000000000000000000000000000000000"
-#endif
 #ifndef DotNetDesktopRuntimeVersion
   #define DotNetDesktopRuntimeVersion "11.0.0"
-#endif
-#ifndef DotNetDesktopRuntimeSHA256
-  #define DotNetDesktopRuntimeSHA256 "0000000000000000000000000000000000000000000000000000000000000000"
 #endif
 #ifndef NodeRuntimeVersion
   #define NodeRuntimeVersion "24.23.0"
@@ -68,7 +70,7 @@ OutputDir=..\artifacts\installer
 OutputBaseFilename={#OutputBaseName}
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription=SpotifySeek native Windows application
-VersionInfoProductName=SpotifySeek
+VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
 VersionInfoVersion=0.1.0.0
 WizardStyle=modern
@@ -111,12 +113,25 @@ begin
   PrerequisiteDownloadPage.ShowBaseNameInsteadOfUrl := True;
 end;
 
+#ifdef InstallerSmokeTest
+function SmokeNeedsRuntime(Name: String): Boolean;
+begin
+#ifdef InstallerSmokeBadRuntime
+  Result := Name = '{#InstallerSmokeBadRuntime}';
+#else
+  Result := False;
+#endif
+end;
+#endif
+
 function NeedsNodeRuntime: Boolean;
+#if !defined(InstallerSmokeTest) || defined(InstallerSmokeWithNode)
 var
   InstalledVersion: AnsiString;
+#endif
 begin
 #if defined(InstallerSmokeTest) && !defined(InstallerSmokeWithNode)
-  Result := False;
+  Result := SmokeNeedsRuntime('Node');
 #else
   Result := True;
   if FileExists(ExpandConstant('{app}\runtime\node\node.exe')) and
@@ -126,19 +141,30 @@ begin
 end;
 
 function NeedsDotNetDesktopRuntime: Boolean;
+#ifndef InstallerSmokeTest
 var
   FindRec: TFindRec;
+#endif
 begin
+#ifdef InstallerSmokeTest
+  Result := SmokeNeedsRuntime('DotNet');
+#else
   Result := not FindFirst(ExpandConstant('{commonpf64}\dotnet\shared\Microsoft.WindowsDesktop.App\11.*'), FindRec);
   if not Result then
     FindClose(FindRec);
+#endif
 end;
 
 function NeedsWindowsAppRuntime: Boolean;
+#ifndef InstallerSmokeTest
 var
   PackageKeys: TArrayOfString;
   Index: Integer;
+#endif
 begin
+#ifdef InstallerSmokeTest
+  Result := SmokeNeedsRuntime('WindowsApp');
+#else
   Result := True;
   if RegGetSubkeyNames(HKCU, 'Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages', PackageKeys) then
   begin
@@ -149,12 +175,18 @@ begin
         Exit;
       end;
   end;
+#endif
 end;
 
 function NeedsVCRedist: Boolean;
+#ifndef InstallerSmokeTest
 var
   Installed, Major, Minor, Build, Revision: Cardinal;
+#endif
 begin
+#ifdef InstallerSmokeTest
+  Result := SmokeNeedsRuntime('VCRedist');
+#else
   Result := True;
   if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) and
      (Installed = 1) and
@@ -169,30 +201,35 @@ begin
       ((Major = {#VCRedistMajor}) and (Minor = {#VCRedistMinor}) and (Build < {#VCRedistBuild})) or
       ((Major = {#VCRedistMajor}) and (Minor = {#VCRedistMinor}) and (Build = {#VCRedistBuild}) and (Revision < {#VCRedistRevision}));
   end;
+#endif
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
   DotNetInstaller, WindowsAppRuntimeInstaller, VCRedistInstaller, NodeArchive, NodeEntryPoint: String;
+  InstallDotNet, InstallWindowsAppRuntime, InstallVCRedist: Boolean;
 begin
   Result := '';
+  InstallDotNet := NeedsDotNetDesktopRuntime;
+  InstallWindowsAppRuntime := NeedsWindowsAppRuntime;
+  InstallVCRedist := NeedsVCRedist;
   InstallNodeRuntime := NeedsNodeRuntime;
 
-  if NeedsDotNetDesktopRuntime or NeedsWindowsAppRuntime or NeedsVCRedist or InstallNodeRuntime then
+  if InstallDotNet or InstallWindowsAppRuntime or InstallVCRedist or InstallNodeRuntime then
   begin
     PrerequisiteDownloadPage.Clear;
-    if NeedsDotNetDesktopRuntime then
+    if InstallDotNet then
       PrerequisiteDownloadPage.Add(
-        'https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/{#DotNetDesktopRuntimeVersion}/windowsdesktop-runtime-{#DotNetDesktopRuntimeVersion}-win-x64.exe',
+        '{#DotNetDesktopRuntimeUrl}',
         'windowsdesktop-runtime-{#DotNetDesktopRuntimeVersion}-win-x64.exe', '{#DotNetDesktopRuntimeSHA256}');
-    if NeedsWindowsAppRuntime then
+    if InstallWindowsAppRuntime then
       PrerequisiteDownloadPage.Add(
-        'https://aka.ms/windowsappsdk/2.7/2.7.0/windowsappruntimeinstall-x64.exe',
+        '{#WindowsAppRuntimeUrl}',
         'WindowsAppRuntimeInstall-x64.exe', '{#WindowsAppRuntimeSHA256}');
-    if NeedsVCRedist then
+    if InstallVCRedist then
       PrerequisiteDownloadPage.Add(
-        'https://aka.ms/vs/17/release/vc_redist.x64.exe',
+        '{#VCRedistUrl}',
         'vc_redist.x64.exe', '{#VCRedistSHA256}');
     if InstallNodeRuntime then
       PrerequisiteDownloadPage.Add(
@@ -203,12 +240,18 @@ begin
     try
       PrerequisiteDownloadPage.Download;
     except
-      Result := 'SpotifySeek could not download a required runtime. Check your internet connection and try setup again.';
+      Log('Runtime download or verification failed: ' + GetExceptionMessage);
+      Result := 'SpotifySeek could not download or verify a required runtime. Try Setup again or use the latest SpotifySeek installer.';
       Exit;
     finally
       PrerequisiteDownloadPage.Hide;
     end;
   end;
+
+#ifdef InstallerSmokeBadRuntime
+  Result := 'The checksum rejection fixture unexpectedly accepted a runtime.';
+  Exit;
+#endif
 
   if InstallNodeRuntime then
   begin
@@ -237,7 +280,7 @@ begin
   WindowsAppRuntimeInstaller := ExpandConstant('{tmp}\WindowsAppRuntimeInstall-x64.exe');
   VCRedistInstaller := ExpandConstant('{tmp}\vc_redist.x64.exe');
 
-  if NeedsDotNetDesktopRuntime then
+  if InstallDotNet then
   begin
     if not ShellExec('runas', DotNetInstaller, '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     begin
@@ -255,7 +298,7 @@ begin
     if ResultCode = 3010 then NeedsRestart := True;
   end;
 
-  if NeedsWindowsAppRuntime then
+  if InstallWindowsAppRuntime then
   begin
     if not Exec(WindowsAppRuntimeInstaller, '--quiet', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     begin
@@ -270,7 +313,7 @@ begin
     if ResultCode = 3010 then NeedsRestart := True;
   end;
 
-  if NeedsVCRedist then
+  if InstallVCRedist then
   begin
     if not ShellExec('runas', VCRedistInstaller, '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     begin

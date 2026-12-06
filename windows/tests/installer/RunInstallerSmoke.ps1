@@ -2,11 +2,18 @@
 param(
     [Parameter(Mandatory)][string]$SetupPath,
     [string]$ProductName = 'SpotifySeek Installer Smoke',
-    [switch]$ExpectPrivateNode
+    [switch]$ExpectPrivateNode,
+    [string]$RejectedSetupPath
 )
 
 $ErrorActionPreference = 'Stop'
 $setup = (Resolve-Path -LiteralPath $SetupPath).Path
+$rejectedSetup = if ($RejectedSetupPath) { (Resolve-Path -LiteralPath $RejectedSetupPath).Path }
+foreach ($candidate in @($setup, $rejectedSetup)) {
+    if ($candidate -and ([string](Get-Item -LiteralPath $candidate).VersionInfo.ProductName).TrimEnd() -ne 'SpotifySeek Installer Smoke') {
+        throw 'The smoke test requires an installer compiled with the isolated smoke identity.'
+    }
+}
 $windowsRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $artifactRoot = [IO.Path]::GetFullPath((Join-Path $windowsRoot 'artifacts\installer-smoke'))
 $uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
@@ -45,10 +52,33 @@ function Assert-InSmokeRoot {
 }
 
 function Invoke-Setup {
-    param([string[]]$AdditionalArguments, [string]$LogName)
-    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDirectory", "/LOG=$(Join-Path $runRoot $LogName)") + $AdditionalArguments
-    $process = Start-Process -FilePath $setup -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
-    if ($process.ExitCode -ne 0) { throw "SpotifySeek setup returned exit code $($process.ExitCode). See $LogName." }
+    param([string[]]$AdditionalArguments, [string]$LogName, [string]$Installer = $setup, [int]$ExpectedExitCode = 0)
+    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="{0}"' -f $installDirectory),
+        ('/LOG="{0}"' -f (Join-Path $runRoot $LogName))) + $AdditionalArguments
+    $process = Start-Process -FilePath $Installer -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+    if ($process.ExitCode -ne $ExpectedExitCode) { throw "SpotifySeek setup returned exit code $($process.ExitCode), expected $ExpectedExitCode. See $LogName." }
+}
+
+function Test-RuntimeRejected {
+    param([string]$LogName)
+    Invoke-Setup -Installer $rejectedSetup -LogName $LogName -ExpectedExitCode 7 -AdditionalArguments @('/TASKS=desktopicon')
+    $log = Get-Content -LiteralPath (Join-Path $runRoot $LogName) -Raw
+    if ($log -notmatch '(?im)^.*Runtime download or verification failed: .*\b(hash of the file is incorrect|hash mismatch|hash does not match)\b') {
+        throw "Setup did not report a checksum rejection. See $LogName."
+    }
+}
+
+function Get-InstalledFingerprint {
+    $files = @(Get-ChildItem -LiteralPath $installDirectory -Recurse -File | Select-Object -ExpandProperty FullName)
+    $files += $startMenuLink, $desktopLink, $dataFixturePath, $musicFixturePath
+    foreach ($file in ($files | Sort-Object)) {
+        '{0} {1} {2}' -f (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash,
+            (Get-Item -LiteralPath $file).LastWriteTimeUtc.Ticks, $file
+    }
+    Get-SpotifySeekEntries | ForEach-Object {
+        $_.Properties | Select-Object DisplayName, DisplayVersion, DisplayIcon, InstallLocation, UninstallString |
+            ConvertTo-Json -Compress
+    }
 }
 
 function Invoke-Uninstall {
@@ -75,6 +105,13 @@ try {
     $musicFixtureHash = (Get-FileHash -LiteralPath $musicFixturePath -Algorithm SHA256).Hash
 
     $installAttempted = $true
+    if ($rejectedSetup) {
+        Test-RuntimeRejected -LogName 'fresh-checksum-rejection.log'
+        if ((Test-Path -LiteralPath $installDirectory) -or (Test-Path -LiteralPath $startMenuLink) -or
+            (Test-Path -LiteralPath $desktopLink) -or @(Get-SpotifySeekEntries).Count -ne 0) {
+            throw 'Setup changed the app folder or registration after rejecting the fresh download.'
+        }
+    }
     Invoke-Setup -AdditionalArguments @() -LogName 'install-default-tasks.log'
     if (-not (Test-Path -LiteralPath (Join-Path $installDirectory 'SpotifySeek.Native.exe'))) { throw 'The app executable was not installed.' }
     if (-not (Test-Path -LiteralPath $startMenuLink)) { throw 'The Start Menu shortcut was not installed.' }
@@ -105,6 +142,21 @@ try {
     if ($entries.Count -ne 1) { throw "An in-place upgrade created duplicate Add/Remove Programs entries ($($entries.Count))." }
     if ($ExpectPrivateNode -and (Get-Item -LiteralPath $node).LastWriteTimeUtc -ne $nodeWriteTime) {
         throw 'The in-place upgrade did not reuse the installed Node runtime.'
+    }
+    if ($rejectedSetup) {
+        $installedExe = Join-Path $installDirectory 'SpotifySeek.Native.exe'
+        [IO.File]::SetLastWriteTimeUtc($installedExe, [DateTime]::UtcNow.AddDays(-10))
+        $before = @(Get-InstalledFingerprint)
+        Test-RuntimeRejected -LogName 'upgrade-checksum-rejection.log'
+        if (Compare-Object $before @(Get-InstalledFingerprint) -CaseSensitive) {
+            throw 'The rejected upgrade changed an installed file, a shortcut, the uninstall entry, or a user fixture.'
+        }
+        if ($ExpectPrivateNode) {
+            $runtime = & $node -p 'process.version + " " + process.arch'
+            if ($LASTEXITCODE -ne 0 -or $runtime -ne 'v24.23.0 x64') { throw 'The prior private runtime failed after the rejected upgrade.' }
+        }
+        & (Join-Path $PSScriptRoot '..\ui\NativeShellSmoke.ps1') -ExecutablePath $installedExe
+        Write-Output 'PASS: a checksum mismatch stopped a fresh install and preserved the prior upgrade files, shortcuts, registration and user fixtures.'
     }
     if ($ExpectPrivateNode) {
         [IO.File]::WriteAllText($readyMarker, '24.0.0')

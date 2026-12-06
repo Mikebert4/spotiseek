@@ -9,6 +9,7 @@ $source = Get-Content -LiteralPath $installerScript -Raw
 $build = Get-Content -LiteralPath $buildScript -Raw
 $project = Get-Content -LiteralPath $projectFile -Raw
 $smokeBuild = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'BuildInstallerSmoke.ps1') -Raw
+$prerequisites = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\installer\Get-InstallerPrerequisiteArguments.ps1') -Raw
 
 function Assert-Contains {
     param([string]$Text, [string]$Pattern, [string]$Description)
@@ -45,16 +46,20 @@ Assert-Contains $source "InstalledVersion <> '\{#NodeRuntimeVersion\}'" 'private
 Assert-Contains $source 'ReplaceInstalledFile\(StagedNode, NodeExecutable, MoveFileReplaceExisting' 'a verified staged runtime can replace an older private runtime'
 Assert-Contains $source '(?im)^Type: filesandordirs; Name: "\{app\}\\runtime\\node"' 'uninstall removes only the app-private Node runtime'
 Assert-Contains $source 'NeedsWindowsAppRuntime' 'Windows App Runtime installation is skipped when the matching package is registered'
-Assert-Contains $build 'WindowsAppRuntimeInstall-x64\.exe' 'build obtains the Windows App Runtime for signature and hash verification'
-Assert-Contains $build 'vc_redist\.x64\.exe' 'build obtains the x64 Visual C++ runtime for signature and hash verification'
-Assert-Contains $build 'windowsdesktop-runtime-' 'build obtains the .NET Desktop Runtime for signature and hash verification'
+Assert-Contains $build 'Get-InstallerPrerequisiteArguments\.ps1' 'production setup takes the download URLs and hashes from the shared builder'
+Assert-Contains $smokeBuild 'Get-InstallerPrerequisiteArguments\.ps1' 'the isolated setup uses the production prerequisite builder'
+Assert-Contains $prerequisites 'Get-AuthenticodeSignature' 'build verifies the publisher signatures of shared runtime packages'
+Assert-Contains $prerequisites 'Get-FileHash.*SHA256' 'build hashes the verified prerequisite packages'
+Assert-Contains $prerequisites 'vs/18/release/\$vcVersion/VC_redist\.x64\.exe' 'the Visual C++ source is version-specific'
+Assert-Contains $source "(?s)'\{#VCRedistUrl\}',\s*'vc_redist\.x64\.exe', '\{#VCRedistSHA256\}'" 'Setup verifies the Visual C++ package from the exact build URL'
+Assert-Contains $source "(?s)'\{#WindowsAppRuntimeUrl\}',\s*'WindowsAppRuntimeInstall-x64\.exe', '\{#WindowsAppRuntimeSHA256\}'" 'Setup verifies the Windows App Runtime from the exact build URL'
+Assert-Contains $source "(?s)'\{#DotNetDesktopRuntimeUrl\}',\s*'windowsdesktop-runtime-\{#DotNetDesktopRuntimeVersion\}-win-x64\.exe', '\{#DotNetDesktopRuntimeSHA256\}'" 'Setup verifies the .NET Desktop Runtime from the exact build URL'
 Assert-Contains $build "'--self-contained', 'false'" 'published app uses the system .NET Desktop Runtime'
 Assert-Contains $build 'SpotifySeek\.Native\.pri' 'build fails if the app PRI resource is omitted from publish output'
 Assert-Contains $project 'Microsoft\.WindowsAppSDK\.WinUI' 'the app references the WinUI component directly'
 Assert-Contains $project 'Microsoft\.WindowsAppSDK\.Runtime' 'the app references the shared Windows App SDK runtime'
-Assert-Contains $smokeBuild 'WindowsAppRuntimeSHA256' 'isolated installer smoke uses the same verified runtime hashes'
-Assert-Contains $smokeBuild 'DotNetDesktopRuntimeSHA256' 'isolated installer smoke uses the same verified .NET package hash'
-if ($source -match '(?im)^Source: "\.\.\\tools\\(WindowsAppRuntimeInstall-x64|vc_redist\.x64)\.exe"') {
+Assert-Contains $source '(?m)^VersionInfoProductName=\{#AppName\}\s*$' 'the smoke installer has distinct file metadata to guard test launches'
+if ($source -match '(?im)^Source: "\.\.\\tools\\') {
     throw 'Installer contract failed: runtime installers must be downloaded at setup, not embedded in the installer.'
 }
 Assert-Contains $project 'PublishUnpackagedProjectPri' 'unpackaged publish copies the app PRI resource beside the executable'
