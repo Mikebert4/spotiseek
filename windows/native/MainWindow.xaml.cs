@@ -41,6 +41,8 @@ public sealed partial class MainWindow : Window
     private Task? _spotifyTask;
     private Task? _playlistTask;
     private Task? _downloadTask;
+    private Task? _nativeDecisionTask;
+    private CancellationTokenSource? _nativeDecisionCancellation;
     private SpotifyPlaylist? _selectedPlaylist;
     private IReadOnlyList<SpotifyPlaylistTrack> _selectedTracks = [];
     private string? _activeDownloadJobId;
@@ -185,11 +187,14 @@ public sealed partial class MainWindow : Window
                         currentPage.SetSpotifyConnectEnabled(true);
                 }
             });
+            await StopNativeDecisionPumpAsync();
             cancellationToken.ThrowIfCancellationRequested();
             var pipeSession = app.BeginWorkerPipeSession();
             _spotifyWorkerApiClient = new SpotifyWorkerApiClient(app.WorkerHttpClient);
             await _backendStartupCoordinator.StartWithCredentialsAsync(runtime.NodeExecutable, runtime.WorkerDirectory,
-                credentials, pipeSession, _dataPaths.Root, cancellationToken);
+                credentials, pipeSession, _dataPaths.Root, cancellationToken, app.UseNativeMatchDecisions);
+            if (app.UseNativeMatchDecisions)
+                await StartNativeDecisionPumpAsync(app.WorkerHttpClient, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -975,6 +980,36 @@ public sealed partial class MainWindow : Window
         catch (UnauthorizedAccessException) { }
     }
 
+    private async Task StartNativeDecisionPumpAsync(HttpClient client, CancellationToken startupToken)
+    {
+        _nativeDecisionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_windowLifetime.Token);
+        var pump = new SpotifyNativeDecisionPump(client);
+        _nativeDecisionTask = pump.RunAsync(_nativeDecisionCancellation.Token);
+        try { await pump.Ready.WaitAsync(TimeSpan.FromSeconds(8), startupToken); }
+        catch
+        {
+            await StopNativeDecisionPumpAsync();
+            await _workerSupervisor.StopAsync();
+            throw;
+        }
+    }
+
+    private async Task StopNativeDecisionPumpAsync()
+    {
+        if (_nativeDecisionCancellation is not { } cancellation) return;
+        cancellation.Cancel();
+        try
+        {
+            if (_nativeDecisionTask is { } task) await task;
+        }
+        finally
+        {
+            cancellation.Dispose();
+            _nativeDecisionCancellation = null;
+            _nativeDecisionTask = null;
+        }
+    }
+
     private void OnWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (_allowClose) return;
@@ -997,6 +1032,7 @@ public sealed partial class MainWindow : Window
             await _workerSupervisor.StopForApplicationExitAsync();
             if (_startupTask is not null)
                 await _startupTask;
+            await StopNativeDecisionPumpAsync();
             if (_spotifyTask is not null)
                 await _spotifyTask;
             if (_playlistTask is not null)

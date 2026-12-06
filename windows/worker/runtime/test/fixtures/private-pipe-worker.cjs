@@ -15,6 +15,9 @@ const settings = new DownloadSettings();
 settings.update({ parentFolder: fixtureRoot, parallelDownloads: 7 });
 const holdTransfer = process.argv.includes('--hold-transfer');
 const nativeQueries = process.argv.includes('--native-queries');
+if (nativeQueries && path.resolve(require('node:os').homedir()) !== fixtureRoot) {
+  throw new Error('Native transfer fixtures require an isolated home directory.');
+}
 const transferJournal = new TransferJournal(stateFile('active-transfers.json'));
 transferJournal.recover();
 const server = new Server({
@@ -23,7 +26,13 @@ const server = new Server({
   soulseekClient: holdTransfer || nativeQueries
     ? new SoulseekWorkerClient('fixture', 'fixture', {
       workerFile: path.join(__dirname, nativeQueries ? 'fake-query-worker.cjs' : 'fake-song-worker.cjs'),
-      workerData: nativeQueries ? { queryLog: path.join(fixtureRoot, 'queries.jsonl') } : undefined,
+      searchRequestTimeoutMs: nativeQueries ? 2500 : 150000,
+      workerData: nativeQueries ? {
+        nativeSearchDecisions: true,
+        holdAfterTransfer: holdTransfer,
+        queryLog: path.join(fixtureRoot, 'queries.jsonl'),
+        transferLog: path.join(fixtureRoot, 'transfers.jsonl')
+      } : undefined,
       transferJournal
     })
     : { close: async () => {} }

@@ -56,7 +56,8 @@ class Slsk {
 
   async download(artist, title, preference, directory, onTemporaryFile, onProgress, existingAction, options) {
     if (!this.activeSources) this.activeSources = new Set();
-    return require('./download-session').downloadSong({ client: this.client, searcher: this.searcher, busy: this.activeSources,
+    const searcher = options?.findMatch ? { pacedQueues: true, find: options.findMatch } : this.searcher;
+    return require('./download-session').downloadSong({ client: this.client, searcher, busy: this.activeSources,
       artist, title, preference, directory, onTemporaryFile, onProgress, existingAction, options });
   }
 

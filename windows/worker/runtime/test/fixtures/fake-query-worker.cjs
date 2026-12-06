@@ -1,35 +1,62 @@
-const { workerData } = require('node:worker_threads');
+const { parentPort, workerData } = require('node:worker_threads');
 const fs = require('node:fs');
 const path = require('node:path');
 const { TrackSearch } = require('../../track-search');
 const { SearchPacer } = require('../../search-pacer');
+const { downloadSong } = require('../../download-session');
 
 const slskPath = require.resolve('../../slsk');
-const fixture = (file, duration) => ({ user: 'fixture peer', file, size: 4500000, duration, bitrate: 320, slots: true, speed: 500 });
+const fixture = (file, duration) => ({ user: 'fixture peer', file, size: 48, duration, bitrate: 320, slots: true, speed: 500 });
 
 class FakeSlsk {
-  constructor() {
+  constructor(_username, _password, { onNetworkPause }) {
     const pacer = new SearchPacer({ intervalMs: 50 });
-    this.client = { search: ({ req }, complete) => {
-      fs.appendFileSync(workerData.queryLog, JSON.stringify(req) + '\n');
-      let results = [];
-      if (req === 'luco superstar') results = [fixture('LUCO - Superstar.mp3', 210)];
-      if (req === 'Massive Attack Teardrop') results = [fixture('Massive Attack - Teardropx.mp3')];
-      if (req === 'fixture restrict') {
-        pacer.pause(Date.now() + 30000, 'Synthetic restriction');
-        const allow = setInterval(() => {
-          if (!fs.existsSync(path.join(path.dirname(workerData.queryLog), 'resume-queries'))) return;
-          clearInterval(allow);
-          pacer.pausedUntil = 0;
-          this.searcher.drain();
-        }, 15).unref();
+    this.client = {
+      download: ({ file, path: temporary }, complete, stream) => {
+        fs.appendFileSync(workerData.transferLog, JSON.stringify({ user: file.user, file: file.file }) + '\n');
+        setImmediate(() => {
+          if (file.user === 'unavailable fixture peer') return complete(new Error('User not exist'));
+          const content = Buffer.alloc(file.size, 37);
+          fs.writeFileSync(temporary, content, { flag: 'wx' });
+          stream.push(content);
+          if (workerData.holdAfterTransfer) pacer.pause(Date.now() + 60000, 'Synthetic restriction during window-close test');
+          complete(null);
+        });
+      },
+      search: ({ req }, complete) => {
+        fs.appendFileSync(workerData.queryLog, JSON.stringify(req) + '\n');
+        let results = [];
+        if (req === 'luco superstar') results = [
+          { ...fixture('LUCO - Superstar.mp3', 210), user: 'unavailable fixture peer', speed: 600 },
+          fixture('Library\\LUCO - Superstar.mp3', 210)
+        ];
+        if (req === 'Massive Attack Teardrop') results = [fixture('Massive Attack - Teardropx.mp3')];
+        if (req === 'Fixture reconnect Survival test') {
+          this.client = null;
+          onNetworkPause({ until: Date.now() + 20000, reason: 'Synthetic reconnect window', kind: 'connection', reconnect: false });
+          parentPort.postMessage({ type: 'heartbeat', ready: false });
+        }
+        if (req === 'fixture restrict') {
+          pacer.pause(Date.now() + 30000, 'Synthetic restriction');
+          const allow = setInterval(() => {
+            if (!fs.existsSync(path.join(path.dirname(workerData.queryLog), 'resume-queries'))) return;
+            clearInterval(allow);
+            pacer.pausedUntil = 0;
+            this.searcher.drain();
+          }, 15).unref();
+        }
+        setTimeout(() => complete(null, results), 15);
       }
-      setTimeout(() => complete(null, results), 15);
-    } };
+    };
     this.searcher = new TrackSearch(this.client, { pacer });
+    this.busy = new Set();
   }
 
-  async download(artist, title, format, directory, onTemporary, onProgress, existingAction, { signal }) {
+  async download(artist, title, preference, directory, onTemporaryFile, onProgress, existingAction, options) {
+    if (options.findMatch)
+      return downloadSong({ client: this.client, searcher: { pacedQueues: true, find: options.findMatch },
+        busy: this.busy, artist, title, preference, directory, onTemporaryFile, onProgress, existingAction, options });
+    const { signal } = options;
     return new Promise((resolve, reject) => {
       const abort = () => reject(Object.assign(new Error('Cancelled fixture transfer.'), { code: 'CANCELLED' }));
       if (signal.aborted) abort();

@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$ExecutablePath,
     [Parameter(Mandatory)][string]$WorkerRuntime,
     [switch]$CrashRecovery,
-    [switch]$LongBatch
+    [switch]$LongBatch,
+    [switch]$NativeMatchDecisions
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,10 @@ $data = Join-Path $root 'state'
 $app = $null
 $secondApp = $null
 $worker = $null
+
+if ($NativeMatchDecisions -and ($LongBatch -or $CrashRecovery)) {
+    throw '-NativeMatchDecisions runs a separate fixture from -LongBatch and -CrashRecovery.'
+}
 
 function Wait-FixtureCondition {
     param([scriptblock]$Check, [string]$Failure)
@@ -30,6 +35,7 @@ function Start-FixtureWindow {
     param([string]$State)
     $arguments = @('--smoke-test-supervised-worker', ('"--fixture-worker={0}"' -f $runtime), ('"--data-directory={0}"' -f $State))
     if ($LongBatch) { $arguments += '--fixture-long-batch' }
+    if ($NativeMatchDecisions) { $arguments += '--native-match-decisions' }
     Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path -Parent $exe) -PassThru
 }
 
@@ -42,6 +48,35 @@ try {
     $pidPath = Join-Path $data 'fixture-worker.pid'
     Wait-FixtureCondition { Test-Path -LiteralPath $pidPath } 'The native window did not launch the synthetic worker.'
     $worker = Get-Process -Id ([int](Get-Content -LiteralPath $pidPath))
+    if ($NativeMatchDecisions) {
+        Wait-FixtureCondition {
+            $app.Refresh()
+            if ($app.HasExited) { throw 'The native decision window exited during the batch.' }
+            if ($app.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $text = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($element in $text) {
+                if ($element.Current.Name -like '*Waiting for Soulseek to reconnect safely*') { return $true }
+            }
+            return $false
+        } 'The native window did not display its queued match decision.'
+        $completedSong = @(Get-ChildItem -LiteralPath $data -Recurse -File -Filter 'LUC* - Superstar.mp3')
+        if ($completedSong.Count -ne 1) { throw 'The C# match decision did not result in exactly one completed track.' }
+        $keptHash = (Get-FileHash -LiteralPath $completedSong[0].FullName).Hash
+        if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or -not $worker.WaitForExit(3000)) {
+            throw 'Red X failed to close the native decision pump and worker.'
+        }
+        if ((Get-Content -LiteralPath (Join-Path $data 'fixture-shutdown.txt')) -ne 'cancelled') {
+            throw 'Red X did not cancel the waiting native match decision.'
+        }
+        if ((Get-FileHash -LiteralPath $completedSong[0].FullName).Hash -ne $keptHash -or
+            @(Get-ChildItem -LiteralPath $data -Recurse -Force -File -Filter '*.partial').Count -ne 0 -or
+            (Select-String -LiteralPath (Join-Path $data 'queries.jsonl') -SimpleMatch 'Queued fixture Cancel me' -Quiet)) {
+            throw 'Closing changed a completed file or started work for the cancelled track.'
+        }
+        Write-Output 'PASS: WinUI drove the C# match decision and peer retry, then red X stopped a queued decision and preserved the completed file.'
+        return
+    }
     if ($LongBatch) {
         Wait-FixtureCondition {
             $app.Refresh()

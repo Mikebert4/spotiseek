@@ -26,7 +26,8 @@ public sealed class BackendStartupCoordinator(
         IReadOnlyDictionary<string, string> credentials,
         SpotifyWorkerPipeSession pipeSession,
         string dataDirectory,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool nativeSearchDecisions = false)
     {
         ArgumentNullException.ThrowIfNull(supervisor);
         ArgumentNullException.ThrowIfNull(credentials);
@@ -43,7 +44,8 @@ public sealed class BackendStartupCoordinator(
         }
 
         var nullableCredentials = credentials.ToDictionary(pair => pair.Key, pair => (string?)pair.Value, StringComparer.OrdinalIgnoreCase);
-        var spec = NodeBackendLaunchSpecFactory.Create(nodeExecutable, serverDirectory, nullableCredentials, hostEnvironment, pipeSession, dataDirectory);
+        var spec = NodeBackendLaunchSpecFactory.Create(nodeExecutable, serverDirectory, nullableCredentials,
+            hostEnvironment, pipeSession, dataDirectory, nativeSearchDecisions);
         await supervisor.StartAsync(spec, cancellationToken).ConfigureAwait(false);
     }
 }

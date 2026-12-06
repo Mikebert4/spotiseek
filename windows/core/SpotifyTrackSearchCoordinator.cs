@@ -7,7 +7,8 @@ public sealed record SpotifyTrackSearchContext(
     IReadOnlyList<SoulseekTrackSource>? ReviewResults = null,
     IReadOnlySet<string>? ExcludedPeers = null,
     IReadOnlySet<string>? BusySourceKeys = null,
-    SpotifyTrackSearchError? LastError = null);
+    SpotifyTrackSearchError? LastError = null,
+    IReadOnlySet<string>? BusyTransferKeys = null);
 
 public sealed record SpotifyTrackSearchRequest(
     SpotifyTrackMetadata Track,
@@ -127,7 +128,7 @@ public sealed class SpotifyTrackSearchCoordinator
             if (context.BusySourceKeys?.Any(key => string.Equals(key,
                     SpotifyTrackMatcher.SourceKey(source), StringComparison.OrdinalIgnoreCase)) == true)
                 return true;
-            return false;
+            return context.BusyTransferKeys?.Contains(source.User + "_" + source.File) == true;
         }
 
         IReadOnlyList<TrackMatchScore> Ranked() => SpotifyTrackMatcher.RankCandidates(

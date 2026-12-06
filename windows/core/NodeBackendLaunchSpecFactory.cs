@@ -15,7 +15,8 @@ public static class NodeBackendLaunchSpecFactory
         IReadOnlyDictionary<string, string?> credentials,
         IReadOnlyDictionary<string, string?> hostEnvironment,
         SpotifyWorkerPipeSession pipeSession,
-        string dataDirectory)
+        string dataDirectory,
+        bool nativeSearchDecisions = false)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(hostEnvironment);
@@ -45,6 +46,7 @@ public static class NodeBackendLaunchSpecFactory
         }
         environment["SPOTIFYSEEK_SUPERVISED"] = "1";
         environment["SPOTIFYSEEK_DATA_ROOT"] = Path.GetFullPath(dataDirectory);
+        if (nativeSearchDecisions) environment["SPOTIFYSEEK_SEARCH_DECISIONS"] = "native";
         pipeSession.ConfigureChild(environment, secretValues);
 
         return new WorkerProcessSpec

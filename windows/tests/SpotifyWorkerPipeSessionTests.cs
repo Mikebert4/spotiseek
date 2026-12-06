@@ -38,8 +38,10 @@ public sealed class SpotifyWorkerPipeSessionTests
         foreach (var name in new[] { "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SLSK_USER", "SLSK_PW", "NODE_OPTIONS" })
             start.Environment.Remove(name);
         start.Environment["SPOTIFYSEEK_DATA_ROOT"] = root.FullName;
+        start.Environment["USERPROFILE"] = root.FullName;
+        start.Environment["HOME"] = root.FullName;
         session.ConfigureChild(start.Environment, new List<string>());
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
         using var client = session.CreateClient();
         Assert.AreEqual(Timeout.InfiniteTimeSpan, client.Timeout, "Long file mutations use caller cancellation instead of an HTTP timeout.");
         using var readiness = new HttpWorkerReadinessProbe(client);
@@ -130,6 +132,8 @@ public sealed class SpotifyWorkerPipeSessionTests
                 var sent = File.ReadAllLines(queryLog).Select(line => JsonSerializer.Deserialize<string>(line)).ToArray();
                 Assert.AreEqual(1, sent.Count(query => query == duplicate.Query));
                 Assert.IsFalse(sent.Contains("fixture must never send"));
+
+                await CheckNativeTransferDecisionsAsync(api, client, root.FullName, queryBroker, deadline.Token);
             }
             else
             {
@@ -153,8 +157,113 @@ public sealed class SpotifyWorkerPipeSessionTests
                 child.Kill(entireProcessTree: true);
                 await child.WaitForExitAsync();
             }
-            foreach (var file in root.EnumerateFiles()) file.Delete();
-            root.Delete();
+            var temp = Path.GetFullPath(Path.GetTempPath());
+            var testPath = Path.GetFullPath(root.FullName);
+            if (string.Equals(Path.GetDirectoryName(testPath), Path.TrimEndingDirectorySeparator(temp), StringComparison.OrdinalIgnoreCase)
+                && root.Name.StartsWith("spotifyseek-pipe-fixture-", StringComparison.Ordinal))
+                root.Delete(recursive: true);
+        }
+    }
+
+    private static async Task CheckNativeTransferDecisionsAsync(
+        SpotifyWorkerApiClient api, HttpClient client, string root, SpotifyWorkerQueryBroker queryBroker, CancellationToken token)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var pump = new SpotifyNativeDecisionPump(client, TimeSpan.FromMilliseconds(35));
+        var pumpTask = pump.RunAsync(lifetime.Token);
+        try
+        {
+            await pump.Ready.WaitAsync(token);
+            var playlist = new SpotifyPlaylist("native-fixture", "Native decisions", "", false, 2);
+            var tracks = new[]
+            {
+                new SpotifyPlaylistTrack("spotify:track:fixture-transfer", "LUCØ", "Superstar", "", 210_000),
+                new SpotifyPlaylistTrack("spotify:track:fixture-review", "Massive Attack", "Teardrop", "Mezzanine", 330_000)
+            };
+            var batch = await api.StartDownloadAsync(playlist, tracks, ".mp3", 2, cancellationToken: token);
+            var monitor = new SpotifyWorkerJobMonitor(TimeSpan.FromMilliseconds(30));
+            var complete = await monitor.WaitForCompletionAsync(batch, api.GetJobAsync, cancellationToken: token);
+            Assert.AreEqual("completed", complete.State);
+            Assert.AreEqual("complete", complete.Tracks[0].State);
+            Assert.AreEqual("needs_review", complete.Tracks[1].State);
+            var outputFolder = Path.Combine(root, "Native decisions [native-fixture]");
+            var completedFile = Path.Combine(outputFolder, "LUCØ - Superstar.mp3");
+            CollectionAssert.AreEqual(Enumerable.Repeat((byte)37, 48).ToArray(), File.ReadAllBytes(completedFile));
+            Assert.IsFalse(File.Exists(Path.Combine(outputFolder, "Massive Attack - Teardrop.mp3")));
+
+            var transfers = Path.Combine(root, "transfers.jsonl");
+            var attempts = File.ReadAllLines(transfers);
+            Assert.AreEqual(2, attempts.Length, "The retry must exclude the failed peer, not choose it again.");
+            using (var failed = JsonDocument.Parse(attempts[0]))
+                Assert.AreEqual("unavailable fixture peer", failed.RootElement.GetProperty("user").GetString());
+            using (var successful = JsonDocument.Parse(attempts[1]))
+            {
+                Assert.AreEqual("fixture peer", successful.RootElement.GetProperty("user").GetString());
+                Assert.AreEqual(@"Library\LUCO - Superstar.mp3", successful.RootElement.GetProperty("file").GetString());
+            }
+            var overview = await api.GetOverviewAsync(token);
+            var review = overview.Reviews.Single();
+            Assert.AreEqual(86, review.Candidates.Single().Score);
+            using (var saved = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "track-matches.json"))))
+            {
+                Assert.AreEqual(1, saved.RootElement.GetProperty("version").GetInt32());
+                Assert.AreEqual(review.Id, saved.RootElement.GetProperty("reviews")[0].GetProperty("id").GetString());
+            }
+
+            var approved = await api.ApproveReviewAsync(review.Id, review.Candidates.Single().Id, token);
+            var afterApproval = await monitor.WaitForCompletionAsync(approved, api.GetJobAsync, cancellationToken: token);
+            Assert.AreEqual("complete", afterApproval.Tracks.Single().State);
+            CollectionAssert.AreEqual(Enumerable.Repeat((byte)37, 48).ToArray(),
+                File.ReadAllBytes(Path.Combine(outputFolder, "Massive Attack - Teardrop.mp3")));
+            using (var approvedTransfer = JsonDocument.Parse(File.ReadLines(transfers).Last()))
+            {
+                Assert.AreEqual("fixture peer", approvedTransfer.RootElement.GetProperty("user").GetString());
+                Assert.AreEqual("Massive Attack - Teardropx.mp3", approvedTransfer.RootElement.GetProperty("file").GetString());
+            }
+            Assert.AreEqual(0, (await api.GetOverviewAsync(token)).Reviews.Count);
+
+            var resume = Path.Combine(root, "resume-queries");
+            File.Delete(resume);
+            await queryBroker.SearchAsync(new("fixture restrict", TimeSpan.FromSeconds(1), Fresh: true), token);
+            var held = await api.StartDownloadAsync(playlist,
+                [new("spotify:track:fixture-held", "Queued fixture", "Cancel me", "", 120_000)],
+                ".mp3", 1, cancellationToken: token);
+            while (true)
+            {
+                var current = await api.GetJobAsync(held.Id, token);
+                if (current?.Tracks[0].Message.Contains("Waiting for Soulseek to reconnect safely", StringComparison.Ordinal) == true) break;
+                await Task.Delay(30, token);
+            }
+            await api.CancelAsync(held.Id, token);
+            var cancelled = await monitor.WaitForCompletionAsync(held, api.GetJobAsync, cancellationToken: token);
+            Assert.AreEqual("cancelled", cancelled.State);
+            File.WriteAllText(resume, "");
+            await queryBroker.SearchAsync(new("fixture after cancellation", TimeSpan.FromSeconds(1)), token);
+            Assert.IsFalse(File.ReadLines(Path.Combine(root, "queries.jsonl")).Any(line => line.Contains("Queued fixture Cancel me")));
+            Assert.AreEqual(3, File.ReadAllLines(transfers).Length, "A cancelled decision must never reach the transfer method.");
+            Assert.AreEqual(0, Directory.EnumerateFiles(outputFolder, "*.partial").Count());
+
+            var reconnect = await api.StartDownloadAsync(playlist,
+                [new("spotify:track:fixture-reconnect", "Fixture reconnect", "Survival test", "", 120_000)],
+                ".mp3", 1, cancellationToken: token);
+            while (true)
+            {
+                var current = await api.GetJobAsync(reconnect.Id, token);
+                if (current?.Tracks[0].Message.Contains("Waiting for Soulseek to reconnect safely", StringComparison.Ordinal) == true) break;
+                if (current?.State == "completed") Assert.Fail("The parent download watchdog interrupted its reconnect wait.");
+                await Task.Delay(30, token);
+            }
+            // The fixture's active-search watchdog is 2.5 seconds, shorter than this connection wait.
+            await Task.Delay(2700, token);
+            Assert.AreEqual("searching", (await api.GetJobAsync(reconnect.Id, token))?.Tracks[0].State);
+            await api.CancelAsync(reconnect.Id, token);
+            Assert.AreEqual("cancelled", (await monitor.WaitForCompletionAsync(reconnect, api.GetJobAsync, cancellationToken: token)).State);
+            Assert.AreEqual(3, File.ReadAllLines(transfers).Length);
+        }
+        finally
+        {
+            lifetime.Cancel();
+            await pumpTask;
         }
     }
 

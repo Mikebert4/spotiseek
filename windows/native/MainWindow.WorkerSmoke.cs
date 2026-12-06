@@ -33,18 +33,28 @@ public sealed partial class MainWindow
             {
                 ["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot"),
                 ["TEMP"] = Path.GetTempPath(),
-                ["TMP"] = Path.GetTempPath()
+                ["TMP"] = Path.GetTempPath(),
+                ["USERPROFILE"] = _dataPaths.Root,
+                ["HOME"] = _dataPaths.Root
             };
             var spec = NodeBackendLaunchSpecFactory.Create(resolved.NodeExecutable, runtime,
                 dummyCredentials, environment, pipe, _dataPaths.Root) with
             {
-                Arguments = new[] { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer" }
+                Arguments = app.UseNativeMatchDecisions
+                    ? new[] { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer", "--native-queries" }
+                    : new[] { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer" }
             };
             await _workerSupervisor.StartAsync(spec, cancellationToken);
+            if (app.UseNativeMatchDecisions) await StartNativeDecisionPumpAsync(app.WorkerHttpClient, cancellationToken);
             var longBatch = Environment.GetCommandLineArgs().Contains("--fixture-long-batch", StringComparer.Ordinal);
             var tracks = longBatch
                 ? Enumerable.Range(1, 256).Select(index =>
                     new SpotifyPlaylistTrack("spotify:track:fixture" + index, "Fixture " + index, "Song", "", 180000)).ToArray()
+                : app.UseNativeMatchDecisions ? new[]
+            {
+                new SpotifyPlaylistTrack("spotify:track:fixture-alias", "LUCØ", "Superstar", "", 210000),
+                new SpotifyPlaylistTrack("spotify:track:fixture-held", "Queued fixture", "Cancel me", "", 120000)
+            }
                 : new[]
             {
                 new SpotifyPlaylistTrack("spotify:track:complete", "Complete", "Song", "", 180000),

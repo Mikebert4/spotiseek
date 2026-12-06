@@ -2,12 +2,16 @@ const { parentPort, workerData } = require("node:worker_threads");
 const getStats = require("./soulseek-compat").installCompatibility();
 const Slsk = require("./slsk");
 const { abortable, throwIfCancelled } = require("./cancellation");
+const { NativeDecisionExchange } = require("./native-decision");
 const client = new Slsk(workerData.username, workerData.password, { pacing: workerData.searchPacing,
   reconnectDelayMs: workerData.reconnectDelayMs,
   onNetworkPause: details => parentPort.postMessage({ type: 'network-pause', ...details }) });
 let wasReady = false;
 const temporaryAcks = new Map();
 const controls = new Map();
+const decisions = workerData.nativeSearchDecisions
+  ? new NativeDecisionExchange(message => parentPort.postMessage(message))
+  : null;
 
 setInterval(() => {
   const ready = Boolean(client.client);
@@ -17,6 +21,10 @@ setInterval(() => {
 }, 1000);
 
 parentPort.on("message", async message => {
+  if (message.type === 'decision-answer' || message.type === 'decision-progress') {
+    decisions?.receive(message);
+    return;
+  }
   if (message.type === "temporary-ack") {
     const acknowledge = temporaryAcks.get(message.id);
     if (acknowledge) { temporaryAcks.delete(message.id); acknowledge(); }
@@ -69,6 +77,7 @@ parentPort.on("message", async message => {
       parentPort.postMessage({ type: "temporary", id: message.id, path: temporary });
     }), progress => parentPort.postMessage({ type: "progress", id: message.id, progress }), existingAction,
     { signal: control.controller.signal, timing: workerData.timing, tickMs: workerData.tickMs, track,
+      findMatch: decisions ? request => decisions.request(message.id, request) : undefined,
       onBudget: (budget, report) => { control.budget = budget; control.report = report; } });
     parentPort.postMessage({ type: "result", id: message.id, result });
   } catch (error) {

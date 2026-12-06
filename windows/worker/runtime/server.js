@@ -91,6 +91,7 @@ class Server {
     this.shuttingDown = false;
     this.shutdownPromise = null;
     this.nativeSearchDecisions = nativeSearchDecisions;
+    this.nativeDecisionPollAt = 0;
     this.queryTickets = null;
 
     if (!CLIENT_ID || !CLIENT_SECRET) {
@@ -99,7 +100,9 @@ class Server {
       );
     }
 
-    this.slsk = soulseekClient || new SoulseekWorkerClient(SLSK_USER, SLSK_PW, { transferJournal });
+    this.slsk = soulseekClient || new SoulseekWorkerClient(SLSK_USER, SLSK_PW, {
+      transferJournal, workerData: { nativeSearchDecisions }
+    });
     if (this.slsk.on) this.slsk.on("log", entry => {
       const method = entry.level === "error" ? "error" : entry.level === "warn" ? "warn" : "log";
       console[method](entry.message);
@@ -113,8 +116,9 @@ class Server {
     if (this.nativeSearchDecisions) {
       if (!pipeSession) throw new Error('Native search decisions require the private worker pipe.');
       app.use((req, res, next) => {
-        if (req.method === 'POST' && /^\/(?:download|tracks\/wrong-version|matches\/[^/]+\/(?:approve|reject))$/.test(req.path))
-          return res.status(409).json({ error: 'This worker uses native search decisions.' });
+        if (req.method === 'POST' && /^\/(?:download|tracks\/wrong-version|matches\/[^/]+\/(?:approve|reject))$/.test(req.path) &&
+            Date.now() - this.nativeDecisionPollAt > 5000)
+          return res.status(409).json({ error: 'The native search decision service is not ready.' });
         return next();
       });
     }
@@ -125,6 +129,18 @@ class Server {
       .use(cookieParser());
 
     if (this.nativeSearchDecisions) {
+      app.post('/native-decisions/poll', (req, res) => {
+        const progress = req.body?.progress;
+        if (!Array.isArray(progress) || progress.length > 20 ||
+            progress.some(item => !/^[a-f0-9]{32}$/.test(item?.id) || item?.progress?.state !== 'searching'))
+          return res.status(400).json({ error: 'Invalid native decision status.' });
+        this.nativeDecisionPollAt = Date.now();
+        return res.json(this.slsk.nativeDecisions(progress));
+      });
+      app.put('/native-decisions/:id', (req, res) => {
+        return this.slsk.answerNativeDecision(req.params.id, req.body)
+          ? res.sendStatus(204) : res.sendStatus(404);
+      });
       this.queryTickets = new QueryTickets((...args) => this.slsk.searchQuery(...args));
       app.put('/query-tickets/:id', (req, res) => {
         if (this.shuttingDown) return res.status(503).json({ error: 'The worker is stopping.' });

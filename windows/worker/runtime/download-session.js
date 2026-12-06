@@ -62,7 +62,7 @@ async function downloadAttempt({ client, selectResult, searcher, busy, artist, t
       searchAbort.abort();
       if (options.signal) options.signal.removeEventListener('abort', abort);
       if (error && selected) error.peer = selected.user;
-      try { if (selected) await releaseTransfer(stack, selected, record); }
+      try { if (sourceKey) await releaseTransfer(stack, selected, record); }
       finally {
         if (sourceKey) busy.delete(sourceKey);
         removeTemporary();
@@ -94,6 +94,8 @@ async function downloadAttempt({ client, selectResult, searcher, busy, artist, t
           if (context.excludedPeers.size) throw Object.assign(new Error(`No different peer is currently available after ${context.excludedPeers.size} failed peer${context.excludedPeers.size === 1 ? '' : 's'}. Last error: ${context.lastError.message}`), { code: 'NO_ALTERNATIVE_PEER' });
           throw Object.assign(new Error('No matching source found with an available transfer.'), { code: 'NOT_FOUND' });
         }
+        if (options.findMatch && (context.excludedPeers.has(peerKey(selected.user)) || busy.has(selected.user + '_' + selected.file)))
+          throw Object.assign(new Error('The selected peer is no longer available for this transfer.'), { code: 'PEER_UNAVAILABLE' });
         expectedSize = Number(selected.size);
         if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) throw Object.assign(new Error('The source did not report a valid file size.'), { code: 'PEER_ERROR' });
         const name = `${safePathPart(`${artist} - ${title}`)}${selected.fileType}`;

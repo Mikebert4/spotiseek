@@ -11,6 +11,7 @@ public sealed partial class App : Application
     public SpotifySeekDataPaths DataPaths { get; }
     public ICredentialReader CredentialReader { get; }
     public bool SmokeTestWithoutBackend { get; }
+    public bool UseNativeMatchDecisions { get; }
     public HttpClient WorkerHttpClient { get; private set; }
 
     public App()
@@ -26,6 +27,7 @@ public sealed partial class App : Application
             Environment.GetCommandLineArgs().Skip(1).ToArray());
         SmokeTestWithoutBackend = Environment.GetCommandLineArgs().Skip(1)
             .Any(argument => argument is "--smoke-test-no-backend" or "--smoke-test-reviews" or "--smoke-test-supervised-worker");
+        UseNativeMatchDecisions = Environment.GetCommandLineArgs().Contains("--native-match-decisions", StringComparer.Ordinal);
     }
 
     public SpotifyWorkerPipeSession BeginWorkerPipeSession()

@@ -59,7 +59,7 @@ class SoulseekWorkerClient extends EventEmitter {
       if (this.worker !== worker || this.closed) return;
       if (message.type === 'network-pause') {
         if (message.kind === 'connection') this.connectionFailures = (this.connectionFailures || 0) + 1;
-        this.networkPause = { until: message.until, reason: message.reason };
+        this.networkPause = { until: message.until, reason: message.reason, kind: message.kind };
         this.notify('paused', `${message.reason} New searches are waiting; reconnecting will not be attempted before ${new Date(message.until).toISOString()}.`);
         if (message.reconnect) {
           clearTimeout(this.networkTimer);
@@ -74,6 +74,14 @@ class SoulseekWorkerClient extends EventEmitter {
         else if (!message.ready && this.state === "ready") this.fail(worker, "The Soulseek connection was lost; reconnecting its worker.");
       }
       if (message.type === "ready" && this.state !== "ready" && !(this.networkPause && this.networkPause.until > Date.now())) { this.lastWorkerReady = true; this.networkPause = null; this.connectionFailures = 0; this.notify("ready", "Soulseek is connected."); }
+      if (message.type === 'decision-request' || message.type === 'decision-cancel') {
+        const request = this.pending.get(message.id);
+        if (!request || request.type !== 'download' || !this.workerData.nativeSearchDecisions) return;
+        if (message.type === 'decision-request')
+          request.decision = { id: message.decisionId, transferId: message.id, ...message.request };
+        else if (request.decision?.id === message.decisionId)
+          request.decision = null;
+      }
       if (message.type === "temporary") {
         const request = this.pending.get(message.id) || (this.cancelling.get(message.id) || {}).request;
         if (request && request.directory && typeof message.path === "string" &&
@@ -137,13 +145,26 @@ class SoulseekWorkerClient extends EventEmitter {
     });
   }
 
-  waitReady(signal) {
+  waitReady(signal, onConnectionWait) {
     if (signal && signal.aborted) return Promise.reject(cancelledError());
     if (this.closed || this.state === "failed") return Promise.reject(new Error("Soulseek is stopped. Restart SpotifySeek to reconnect."));
     if (this.worker && (this.state === "ready" || this.state === 'paused' && this.lastWorkerReady)) return Promise.resolve();
     return new Promise((resolve, reject) => {
       let timer;
-      const arm = () => { clearTimeout(timer); timer = setTimeout(() => { cleanup(); reject(new Error("Soulseek has not connected yet. Check its login messages and try again.")); }, this.options.readyTimeoutMs + Math.max(0, (this.networkPause && this.networkPause.until || 0) - Date.now())); };
+      const arm = () => {
+        const now = Date.now();
+        const until = this.networkPause?.until > now ? this.networkPause.until : now + this.options.readyTimeoutMs;
+        onConnectionWait?.({
+          searchWaitReason: this.networkPause?.kind === 'restriction' ? 'restriction' : 'connection',
+          searchWaitUntil: until,
+          searchQueuePosition: 1
+        });
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          cleanup();
+          reject(new Error("Soulseek has not connected yet. Check its login messages and try again."));
+        }, this.options.readyTimeoutMs + Math.max(0, (this.networkPause?.until || 0) - now));
+      };
       const cleanup = () => { clearTimeout(timer); this.off("state", changed); if (signal) signal.removeEventListener("abort", aborted); };
       const aborted = () => { cleanup(); reject(cancelledError()); };
       const changed = () => {
@@ -201,19 +222,45 @@ class SoulseekWorkerClient extends EventEmitter {
       progress => {
         if (progress.searchQueued) consumer.onQueued(progress);
         else consumer.onStarted();
-      });
+      }, undefined, consumer.onQueued);
   }
 
-  runWithSignal(signal, type, args, onProgress, directory) {
+  nativeDecisions(progress = []) {
+    const transfers = [];
+    const requests = [];
+    const updates = new Map(progress.map(item => [item.id, item.progress]));
+    for (const [id, request] of this.pending) {
+      if (request.type !== 'download') continue;
+      transfers.push(id);
+      if (!request.decision) continue;
+      requests.push(request.decision);
+      const update = updates.get(request.decision.id);
+      if (update) this.worker?.postMessage({ type: 'decision-progress', decisionId: request.decision.id, progress: update });
+    }
+    return { transfers, requests };
+  }
+
+  answerNativeDecision(id, answer) {
+    if (!this.worker || this.closed) return false;
+    for (const request of this.pending.values()) {
+      if (request.decision?.id !== id) continue;
+      request.decision = null;
+      this.worker.postMessage({ type: 'decision-answer', decisionId: id, answer });
+      return true;
+    }
+    return false;
+  }
+
+  runWithSignal(signal, type, args, onProgress, directory, onConnectionWait) {
     const perform = async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         throwIfCancelled(signal);
-        await this.waitReady(signal);
+        await this.waitReady(signal, onConnectionWait);
         throwIfCancelled(signal);
         try {
           return await new Promise((resolve, reject) => {
             const id = ++this.requestId;
-            const request = { resolve, reject, signal, directory, onProgress };
+            const request = { resolve, reject, signal, directory, onProgress, type };
             this.pending.set(id, request);
             this.armRequest(id, request, 'searching');
             if (type === "download") onProgress({ state: "searching", percent: null });
