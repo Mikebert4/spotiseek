@@ -6,10 +6,12 @@ param(
     [int]$StartupTimeoutSeconds = 30,
     [ValidateRange(1, 60)]
     [int]$ShutdownTimeoutSeconds = 10,
-    [switch]$Reviews
+    [switch]$Reviews,
+    [switch]$Playlists
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Reviews -and $Playlists) { throw 'Choose one specialised UI fixture per run.' }
 $resolvedExecutable = (Resolve-Path -LiteralPath $ExecutablePath).Path
 $process = $null
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('SpotifySeek-native-smoke-' + [Guid]::NewGuid().ToString('N'))
@@ -17,15 +19,16 @@ $testData = Join-Path $testRoot 'data'
 New-Item -ItemType Directory -Path $testData -Force | Out-Null
 
 function Wait-SmokeElement {
-    param([string]$Name, [string]$AutomationId, [string]$NamePrefix, [switch]$Gone)
+    param([string]$Name, [string]$AutomationId, [string]$NamePrefix, [string]$NameContaining, [switch]$Gone)
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds(8)
     do {
-        if ($NamePrefix) {
+        if ($NamePrefix -or $NameContaining) {
             $elements = $window.FindAll(
                 [System.Windows.Automation.TreeScope]::Descendants,
                 [System.Windows.Automation.Condition]::TrueCondition)
             foreach ($element in $elements) {
-                if ($element.Current.Name.StartsWith($NamePrefix)) { return $element }
+                if (($NamePrefix -and $element.Current.Name.StartsWith($NamePrefix)) -or
+                    ($NameContaining -and $element.Current.Name.Contains($NameContaining))) { return $element }
             }
         } else {
             $property = if ($AutomationId) {
@@ -41,7 +44,7 @@ function Wait-SmokeElement {
         }
         Start-Sleep -Milliseconds 100
     } while ([DateTimeOffset]::UtcNow -lt $deadline)
-    if ($Reviews) {
+    if ($Reviews -or $Playlists) {
         $visibleNames = foreach ($element in $window.FindAll(
             [System.Windows.Automation.TreeScope]::Descendants,
             [System.Windows.Automation.Condition]::TrueCondition)) {
@@ -49,7 +52,7 @@ function Wait-SmokeElement {
         }
         Write-Host ($visibleNames -join ' | ')
     }
-    throw "Could not find the control '$Name$AutomationId$NamePrefix'."
+    throw "Could not find the control '$Name$AutomationId$NamePrefix$NameContaining'."
 }
 
 function Invoke-SmokeButton {
@@ -57,11 +60,27 @@ function Invoke-SmokeButton {
     $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+function Open-PlaylistPicker {
+    $picker = Wait-SmokeElement -AutomationId 'PlaylistPicker'
+    if (-not $picker.Current.IsEnabled) { throw 'The playlist picker is disabled.' }
+    $expand = $picker.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    if ($expand.Current.ExpandCollapseState -ne [System.Windows.Automation.ExpandCollapseState]::Expanded) { $expand.Expand() }
+    return $expand
+}
+
+function Select-FixturePlaylist {
+    param([string]$Name)
+    $expand = Open-PlaylistPicker
+    $item = Wait-SmokeElement -NameContaining $Name
+    $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $expand.Collapse() }
+}
+
 try {
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
 
-    $mode = if ($Reviews) { '--smoke-test-reviews' } else { '--smoke-test-no-backend' }
+    $mode = if ($Reviews) { '--smoke-test-reviews' } elseif ($Playlists) { '--smoke-test-playlists' } else { '--smoke-test-no-backend' }
     $process = Start-Process -FilePath $resolvedExecutable -ArgumentList @($mode, "`"--data-directory=$testData`"") -WorkingDirectory (Split-Path -Parent $resolvedExecutable) -PassThru
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
     do {
@@ -140,6 +159,35 @@ try {
         $null = Wait-SmokeElement -Name 'Later'
     }
 
+    if ($Playlists) {
+        $null = Wait-SmokeElement -Name 'Spotify connected. 3 playlists loaded.'
+        $expand = Open-PlaylistPicker
+        $empty = Wait-SmokeElement -NamePrefix 'Empty playlist'
+        $restricted = Wait-SmokeElement -NameContaining 'Metadata only'
+        if ($empty.Current.Name -notlike '*0 items' -or $restricted.Current.Name -notlike '*items unavailable') {
+            throw 'The picker did not distinguish an empty playlist from missing item metadata.'
+        }
+        $expand.Collapse()
+
+        Select-FixturePlaylist 'Metadata only'
+        $null = Wait-SmokeElement -NamePrefix 'Spotify does not allow this account to load'
+        Invoke-SmokeButton (Wait-SmokeElement -AutomationId 'ConnectSpotifyButton')
+        $null = Wait-SmokeElement -NamePrefix "The Spotify developer app's request quota is exhausted"
+
+        Select-FixturePlaylist 'Available playlist'
+        $null = Wait-SmokeElement -NamePrefix 'Spotify is limiting requests.'
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Retry playlist')
+        $null = Wait-SmokeElement -Name 'Available fixture song'
+
+        Select-FixturePlaylist 'Liked Songs'
+        $null = Wait-SmokeElement -NamePrefix 'Spotify did not grant access to Liked Songs.'
+        $connect = Wait-SmokeElement -Name 'Reconnect to Spotify'
+        Invoke-SmokeButton $connect
+        $null = Wait-SmokeElement -Name 'Spotify connected. 3 playlists loaded.'
+        Select-FixturePlaylist 'Liked Songs'
+        $null = Wait-SmokeElement -Name 'Newly available liked song'
+    }
+
     if (-not $process.CloseMainWindow()) {
         throw 'Windows did not accept a close request for the native app window.'
     }
@@ -149,6 +197,8 @@ try {
 
     if ($Reviews) {
         Write-Output 'PASS: native Later, approve and reject actions, activity updates, and window-close exit with a review dialog open.'
+    } elseif ($Playlists) {
+        Write-Output 'PASS: playlist labels, denied selection, quota-safe refresh, retry of the same playlist, and renewed Liked Songs approval.'
     } else {
         Write-Output 'PASS: native window, accessible status, settings, review/activity controls and window-close exit without loading credentials or starting the backend.'
     }

@@ -31,6 +31,7 @@ public sealed partial class MainPage : Page
     private bool _suppressDownloadOptionsChanged;
     private bool _hasDownloadPreview;
     private string? _selectedWorkerPlaylistId;
+    private SpotifyPlaylist? _playlistToRetry;
     private string? _activityWorkerStartedAt;
     private readonly SpotifySkippedSongsSnapshotGate _skippedSongsState = new();
 
@@ -87,6 +88,7 @@ public sealed partial class MainPage : Page
     {
         ConnectSpotifyButton.IsEnabled = false;
         PlaylistPicker.IsEnabled = false;
+        StartDownloadButton.IsEnabled = false;
         SpotifyAccountStatus.Text = "Waiting for Spotify approval in your browser…";
         PlaylistLoadStatus.Text = string.Empty;
     }
@@ -95,26 +97,56 @@ public sealed partial class MainPage : Page
     {
         ConnectSpotifyButton.IsEnabled = false;
         PlaylistPicker.IsEnabled = false;
+        StartDownloadButton.IsEnabled = false;
         SpotifyAccountStatus.Text = "Refreshing your Spotify playlists…";
     }
 
     public void SetSpotifyReconnectRequired()
     {
+        ClearPlaylistRetry();
         ConnectSpotifyButton.Content = "Reconnect to Spotify";
         ConnectSpotifyButton.IsEnabled = true;
         PlaylistPicker.IsEnabled = false;
+        StartDownloadButton.IsEnabled = false;
         SpotifyAccountStatus.Text = "Your Spotify sign-in expired or no longer has the required access. Connect again to continue.";
     }
 
-    public void SetSpotifyFailure(string detail)
+    public void SetSpotifyFailure(string detail, bool canRefresh = false)
     {
+        if (canRefresh) ConnectSpotifyButton.Content = "Refresh playlists";
         ConnectSpotifyButton.IsEnabled = true;
         PlaylistPicker.IsEnabled = true;
+        StartDownloadButton.IsEnabled = _hasDownloadPreview && Tracks.Count > 0;
         SpotifyAccountStatus.Text = detail;
+    }
+
+    public void SetPlaylistLoadFailure(SpotifyPlaylist playlist, string detail)
+    {
+        _playlistToRetry = playlist;
+        PlaylistLoadStatus.Text = detail;
+        RetryPlaylistButton.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+    }
+
+    private void OnRetryPlaylistClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args)
+    {
+        if (_playlistToRetry is { } playlist) PlaylistSelectionRequested?.Invoke(this, playlist);
+    }
+
+    private void ClearPlaylistRetry()
+    {
+        _playlistToRetry = null;
+        RetryPlaylistButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+    }
+
+    public void SetLibraryApprovalRequired()
+    {
+        ConnectSpotifyButton.Content = "Reconnect to Spotify";
+        ConnectSpotifyButton.IsEnabled = true;
     }
 
     public void SetSpotifyPlaylists(IReadOnlyList<SpotifyPlaylist> playlists)
     {
+        ClearPlaylistRetry();
         _selectedWorkerPlaylistId = null;
         _playlistItems.Clear();
         PlaylistPicker.Items.Clear();
@@ -130,9 +162,12 @@ public sealed partial class MainPage : Page
         }.Concat(playlists);
         foreach (var playlist in selections)
         {
+            var label = playlist.IsLikedSongs ? "Liked Songs  ·  saved tracks"
+                : playlist.ItemCount is int count ? $"{playlist.Name}  ·  {count} items"
+                : $"⚠  {playlist.Name}  ·  items unavailable";
             var item = new ComboBoxItem
             {
-                Content = playlist.IsLikedSongs ? "Liked Songs  ·  saved tracks" : playlist.Name + "  ·  " + playlist.ItemCount + " items",
+                Content = label,
                 Tag = playlist
             };
             _playlistItems.Add(playlist.Id, item);
@@ -151,6 +186,7 @@ public sealed partial class MainPage : Page
 
     public void SetPlaylistLoading(SpotifyPlaylist playlist)
     {
+        ClearPlaylistRetry();
         _selectedWorkerPlaylistId = playlist.IsLikedSongs ? "__liked_songs__" : playlist.Id;
         PlaylistLoadStatus.Text = "Loading the latest tracks for “" + playlist.Name + "”…";
         Tracks.Clear();

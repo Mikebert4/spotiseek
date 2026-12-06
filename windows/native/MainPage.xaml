@@ -81,13 +81,14 @@
                             TextWrapping="Wrap" />
                         <Button
                             x:Name="ConnectSpotifyButton"
-                            AutomationProperties.Name="Connect to Spotify"
+                            AutomationProperties.AutomationId="ConnectSpotifyButton"
                             Content="Connect to Spotify"
                             IsEnabled="False"
                             HorizontalAlignment="Left"
                             Click="OnConnectSpotifyClick" />
                         <ComboBox
                             x:Name="PlaylistPicker"
+                            AutomationProperties.AutomationId="PlaylistPicker"
                             AutomationProperties.Name="Spotify playlists"
                             Header="Choose a playlist"
                             PlaceholderText="Connect to load playlists"
@@ -105,6 +106,8 @@
                             x:Name="PlaylistLoadStatus"
                             AutomationProperties.AutomationId="PlaylistLoadStatus"
                             TextWrapping="Wrap" />
+                        <Button x:Name="RetryPlaylistButton" Content="Retry playlist" Visibility="Collapsed"
+                            HorizontalAlignment="Left" Click="OnRetryPlaylistClick" />
                         <ListView
                             x:Name="PlaylistTracks"
                             AutomationProperties.Name="Selected playlist tracks"

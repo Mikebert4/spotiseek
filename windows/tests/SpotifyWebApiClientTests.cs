@@ -83,6 +83,112 @@ public sealed class SpotifyWebApiClientTests
     }
 
     [TestMethod]
+    public async Task AnOmittedPlaylistCountIsDistinctFromAnEmptyPlaylist()
+    {
+        using var http = new HttpClient(new DelegateHandler((_, _) => Task.FromResult(Json(HttpStatusCode.OK, """
+            {"total":4,"next":null,"items":[
+              {"id":"limited","name":"Metadata only","owner":{"id":"another"}},
+              {"id":"empty","name":"Empty owned playlist","items":{"total":0}},
+              {"id":"older","name":"Legacy metadata","tracks":{"total":4}},
+              {"id":"null-count","name":"Unavailable count","items":null}
+            ]}
+            """))));
+        var playlists = await new SpotifyWebApiClient(http).GetCurrentUserPlaylistsAsync("synthetic-token");
+        CollectionAssert.AreEqual(new int?[] { null, 0, 4, null }, playlists.Select(playlist => playlist.ItemCount).ToArray());
+        Assert.AreEqual("empty", playlists[1].Id);
+    }
+
+    [TestMethod]
+    public async Task UsesTheDocumentedNextOffsetAndStopsOnNullEvenIfTheCountHasChanged()
+    {
+        var visited = new List<string>();
+        using var http = new HttpClient(new DelegateHandler((request, _) =>
+        {
+            visited.Add(request.RequestUri!.Query);
+            return Task.FromResult(Json(HttpStatusCode.OK, visited.Count == 1 ? """
+                {"total":60,"next":"https://api.spotify.com/v1/me/tracks?offset=50&limit=50","items":[
+                  {"track":null},
+                  {"track":{"type":"track","uri":"spotify:local:artist:album:local:120","name":"Local file","artists":[{"name":"Fixture"}]}}
+                ]}
+                """ : """
+                {"total":75,"next":null,"items":[
+                  {"track":{"type":"track","uri":"spotify:track:latestfixture","name":"Latest fixture","artists":[{"name":"Fixture"}]}}
+                ]}
+                """));
+        }));
+        var tracks = await new SpotifyWebApiClient(http).GetSavedTracksAsync("synthetic-token");
+        CollectionAssert.AreEqual(new[] { "?limit=50&offset=0", "?limit=50&offset=50" }, visited);
+        Assert.AreEqual("spotify:track:latestfixture", tracks.Single().Uri);
+    }
+
+    [TestMethod]
+    [DataRow("https://example.test/v1/me/tracks?offset=50")]
+    [DataRow("https://api.spotify.com/v1/me/playlists?offset=50")]
+    [DataRow("https://api.spotify.com/v1/me/tracks?offset=0")]
+    [DataRow("https://api.spotify.com/v1/me/tracks?offset=100001")]
+    public async Task RejectsInvalidPaginationWithoutSendingAnotherRequest(string next)
+    {
+        var calls = 0;
+        using var http = new HttpClient(new DelegateHandler((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(Json(HttpStatusCode.OK, JsonSerializer.Serialize(new { total = 100, next, items = Array.Empty<object>() })));
+        }));
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => new SpotifyWebApiClient(http).GetSavedTracksAsync("synthetic-token"));
+        Assert.AreEqual(1, calls);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RateLimitWaitAppliesToOtherReadsUntilSpotifyAllowsAnotherRequest(bool useDate)
+    {
+        var time = new TestClock();
+        var calls = 0;
+        using var http = new HttpClient(new DelegateHandler((_, _) =>
+        {
+            if (++calls > 1) return Task.FromResult(Json(HttpStatusCode.OK, """{"total":0,"items":[],"next":null}"""));
+            var response = Json(HttpStatusCode.TooManyRequests, "{}");
+            response.Headers.RetryAfter = useDate ? new(time.UtcNow.AddSeconds(4)) : new(TimeSpan.FromSeconds(4));
+            return Task.FromResult(response);
+        }));
+        var client = new SpotifyWebApiClient(http, time);
+        var limited = await Assert.ThrowsExactlyAsync<SpotifyApiException>(() => client.GetSavedTracksAsync("synthetic-token"));
+        Assert.AreEqual(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        StringAssert.Contains(limited.Message, "4 seconds");
+        time.UtcNow = time.UtcNow.AddSeconds(3);
+        var blocked = await Assert.ThrowsExactlyAsync<SpotifyApiException>(() => client.GetPlaylistItemsAsync("synthetic-token", "playlist"));
+        StringAssert.Contains(blocked.Message, "1 second");
+        Assert.AreEqual(1, calls);
+        time.UtcNow = time.UtcNow.AddSeconds(1);
+        Assert.AreEqual(0, (await client.GetPlaylistItemsAsync("synthetic-token", "playlist")).Count);
+        Assert.AreEqual(2, calls);
+    }
+
+    [TestMethod]
+    public async Task QuotaReasonIsDisplayedWithoutEchoingTheServiceErrorBody()
+    {
+        var calls = 0;
+        using var http = new HttpClient(new DelegateHandler((_, _) =>
+        {
+            calls++;
+            var response = Json(HttpStatusCode.TooManyRequests, """
+                {"error":{"status":429,"reason":"QUOTA_EXCEEDED","message":"synthetic-private-message"}}
+                """);
+            response.Headers.RetryAfter = new(TimeSpan.FromMinutes(1));
+            return Task.FromResult(response);
+        }));
+        var client = new SpotifyWebApiClient(http, new TestClock());
+        var limited = await Assert.ThrowsExactlyAsync<SpotifyApiException>(() => client.GetCurrentUserPlaylistsAsync("synthetic-token"));
+        Assert.AreEqual(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        StringAssert.Contains(limited.Message, "request quota is exhausted");
+        Assert.IsFalse(limited.Message.Contains("synthetic-private-message", StringComparison.Ordinal));
+        var blocked = await Assert.ThrowsExactlyAsync<SpotifyApiException>(() => client.GetSavedTracksAsync("synthetic-token"));
+        Assert.AreEqual(limited.Message, blocked.Message);
+        Assert.AreEqual(1, calls);
+    }
+
+    [TestMethod]
     public async Task FetchesSavedTracksFromCurrentLibraryEndpointAndSkipsUnavailableItems()
     {
         string? requestedUri = null;
@@ -160,6 +266,12 @@ public sealed class SpotifyWebApiClientTests
     {
         Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
     };
+
+    private sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset UtcNow { get; set; } = new(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
 
     private sealed class DelegateHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
