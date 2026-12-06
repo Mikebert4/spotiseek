@@ -53,7 +53,23 @@ if (nativeQueries && longBatch) {
   };
 }
 if (holdTransfer) fs.writeFileSync(path.join(fixtureRoot, 'fixture-worker.pid'), String(process.pid));
-server.serveExpress(undefined, readWorkerPipeSession(process.env));
+const listener = server.serveExpress(undefined, readWorkerPipeSession(process.env));
+if (nativeQueries && !holdTransfer) {
+  const sendJson = require('express').response.json;
+  let dropped = false;
+  listener.prependListener('request', (req, res) => {
+    if (req.url !== '/native-decisions/poll') return;
+    res.json = function (value) {
+      const submittedFirstPage = req.body?.retryPlans?.some(plan => plan.from === 0 && plan.indices.length === 256);
+      if (!dropped && submittedFirstPage && value.retryPages?.some(page => page.from === 256)) {
+        dropped = true;
+        fs.writeFileSync(path.join(fixtureRoot, 'retry-page-reply-dropped.txt'), 'committed');
+        return this.destroy();
+      }
+      return sendJson.call(this, value);
+    };
+  });
+}
 attachShutdownControl(process.stdin, {
   async shutdown() {
     await server.shutdown();

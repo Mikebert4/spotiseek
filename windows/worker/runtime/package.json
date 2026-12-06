@@ -4,8 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --test test/*.test.cjs",
-    "test:coverage": "node --test --experimental-test-coverage test/*.test.cjs"
+    "test": "node test/run-tests.cjs",
+    "test:coverage": "node test/run-tests.cjs --experimental-test-coverage"
   },
   "keywords": [],
   "author": "",

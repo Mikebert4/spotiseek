@@ -77,10 +77,11 @@ class SoulseekWorkerClient extends EventEmitter {
       if (message.type === 'decision-request' || message.type === 'decision-cancel') {
         const request = this.pending.get(message.id);
         if (!request || request.type !== 'download' || !this.workerData.nativeSearchDecisions) return;
-        if (message.type === 'decision-request')
+        if (message.type === 'decision-request') {
+          this.retireDecision(request);
           request.decision = { id: message.decisionId, transferId: message.id, ...message.request };
-        else if (request.decision?.id === message.decisionId)
-          request.decision = null;
+          request.decisionLifetime = new AbortController();
+        } else if (request.decision?.id === message.decisionId) this.retireDecision(request);
       }
       if (message.type === "temporary") {
         const request = this.pending.get(message.id) || (this.cancelling.get(message.id) || {}).request;
@@ -113,6 +114,7 @@ class SoulseekWorkerClient extends EventEmitter {
         const request = this.pending.get(message.id);
         if (request) {
           this.pending.delete(message.id);
+          this.retireDecision(request);
           clearTimeout(request.timer);
           this.forgetTemporary(request.temporary);
           if (message.error) { const error = new Error(message.error); error.code = message.errorCode; request.reject(error); }
@@ -132,7 +134,7 @@ class SoulseekWorkerClient extends EventEmitter {
     const error = new Error(message);
     const temporary = [...this.pending.values()].filter(request => request.temporary).map(request => request.temporary);
     error.code = "WORKER_RESTART";
-    for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(error); }
+    for (const request of this.pending.values()) { this.retireDecision(request); clearTimeout(request.timer); request.reject(error); }
     this.pending.clear();
     this.restartTimes = this.restartTimes.filter(time => Date.now() - time < 60000);
     const restartAllowed = this.restartTimes.length < this.options.maxRestarts;
@@ -244,11 +246,23 @@ class SoulseekWorkerClient extends EventEmitter {
     if (!this.worker || this.closed) return false;
     for (const request of this.pending.values()) {
       if (request.decision?.id !== id) continue;
-      request.decision = null;
+      this.retireDecision(request);
       this.worker.postMessage({ type: 'decision-answer', decisionId: id, answer });
       return true;
     }
     return false;
+  }
+
+  decisionSignal(id) {
+    for (const request of this.pending.values())
+      if (request.decision?.id === id && !request.signal?.aborted) return request.decisionLifetime?.signal;
+    return undefined;
+  }
+
+  retireDecision(request) {
+    request.decision = null;
+    request.decisionLifetime?.abort();
+    request.decisionLifetime = null;
   }
 
   runWithSignal(signal, type, args, onProgress, directory, onConnectionWait) {
@@ -299,7 +313,7 @@ class SoulseekWorkerClient extends EventEmitter {
     const request = this.pending.get(id);
     if (!request) return Promise.resolve();
     return new Promise(resolve => {
-      this.pending.delete(id); clearTimeout(request.timer);
+      this.pending.delete(id); this.retireDecision(request); clearTimeout(request.timer);
       const worker = this.worker;
       const timer = setTimeout(() => this.recycleForCancellation(worker), Math.min(this.options.cancelTimeoutMs, this.options.heartbeatTimeoutMs / 2));
       this.cancelling.set(id, { request, worker, resolve, timer });
@@ -361,6 +375,7 @@ class SoulseekWorkerClient extends EventEmitter {
     this.notify("restarting", "A transfer did not acknowledge cancellation. Reconnecting Soulseek; other interrupted songs will retry.");
     const temporary = [];
     for (const request of this.pending.values()) {
+      this.retireDecision(request);
       clearTimeout(request.timer); if (request.temporary) temporary.push(request.temporary);
       request.reject(Object.assign(new Error("The transfer worker was reconnected."), { code: "WORKER_RESTART" }));
     }
@@ -388,7 +403,7 @@ class SoulseekWorkerClient extends EventEmitter {
     clearTimeout(this.restartTimer);
     clearTimeout(this.networkTimer);
     const temporary = [...this.pending.values()].filter(request => request.temporary).map(request => request.temporary);
-    for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(new Error("Soulseek was stopped.")); }
+    for (const request of this.pending.values()) { this.retireDecision(request); clearTimeout(request.timer); request.reject(new Error("Soulseek was stopped.")); }
     this.pending.clear();
     const worker = this.worker;
     this.worker = null;

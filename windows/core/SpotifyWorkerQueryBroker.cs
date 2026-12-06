@@ -7,7 +7,8 @@ namespace SpotifySeek.Native.Core;
 /// <summary>Delegates one query to the worker's paced queue without holding a pipe lane while it waits.</summary>
 public sealed class SpotifyWorkerQueryBroker(
     HttpClient httpClient,
-    TimeSpan? pollInterval = null) : ISpotifySeekQueryBroker
+    TimeSpan? pollInterval = null,
+    string? decisionId = null) : ISpotifySeekQueryBroker
 {
     private readonly HttpClient _client = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
     private readonly TimeSpan _pollInterval = pollInterval ?? TimeSpan.FromMilliseconds(200);
@@ -30,6 +31,7 @@ public sealed class SpotifyWorkerQueryBroker(
         var start = new
         {
             query = request.Query,
+            decisionId,
             timeoutMs = (int)Math.Ceiling(request.Timeout.TotalMilliseconds),
             queueTimeoutMs = request.QueueTimeout is { } allowed ? (int?)Math.Ceiling(allowed.TotalMilliseconds) : null,
             fresh = request.Fresh

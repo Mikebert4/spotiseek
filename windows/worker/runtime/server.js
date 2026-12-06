@@ -14,6 +14,7 @@ const { throwIfCancelled, abortable } = require("./cancellation");
 const { SkippedSongs } = require("./skipped-songs");
 const { DownloadSettings, chooseFolder } = require("./download-settings");
 const { BatchRunner } = require("./batch-runner");
+const { NativeRetrySelection, pageSize: retryPageSize } = require('./native-retry-selection');
 const { setMaxListeners } = require("node:events");
 const { getUploadStatus } = require("./upload-status");
 const { MatchMemory, digest } = require('./match-memory');
@@ -95,6 +96,7 @@ class Server {
     this.nativeSearchDecisions = nativeSearchDecisions;
     this.nativeDecisionPollAt = 0;
     this.nativeBatchPasses = new Map();
+    this.nativeRetrySelections = new Map();
     this.nativeLeaseTimer = null;
     this.queryTickets = null;
 
@@ -136,18 +138,25 @@ class Server {
     if (this.nativeSearchDecisions) {
       app.post('/native-decisions/poll', (req, res) => {
         if (this.shuttingDown) return res.status(503).json({ error: 'The worker is stopping.' });
-        const { progress, batchPlans } = req.body || {};
+        const { progress, batchPlans, retryPlans } = req.body || {};
         if (!Array.isArray(progress) || progress.length > 20 ||
             progress.some(item => !decisionId.test(item?.id) || item?.progress?.state !== 'searching') ||
             !Array.isArray(batchPlans) || batchPlans.length > maxNativeBatches ||
             batchPlans.some(plan => !decisionId.test(plan?.id) || !Number.isSafeInteger(plan?.from) || plan.from < 0 ||
               !Number.isInteger(plan.count) || plan.count < 1 || plan.count > 20 ||
-              !Number.isInteger(plan.limit) || plan.limit < plan.count || plan.limit > 20))
+              !Number.isInteger(plan.limit) || plan.limit < plan.count || plan.limit > 20) ||
+            !Array.isArray(retryPlans) || retryPlans.length > maxNativeBatches ||
+            retryPlans.some(plan => !decisionId.test(plan?.id) || !Number.isSafeInteger(plan?.from) || plan.from < 0 ||
+              !Array.isArray(plan.indices) || plan.indices.length > retryPageSize ||
+              plan.indices.some(index => !Number.isSafeInteger(index) || index < 0)))
           return res.status(400).json({ error: 'Invalid native decision status.' });
         this.renewNativeLease();
         for (const plan of batchPlans) this.nativeBatchPasses.get(plan.id)?.applyPlan?.(plan);
+        for (const plan of retryPlans) this.nativeRetrySelections.get(plan.id)?.apply(plan);
         const batches = [...this.nativeBatchPasses].map(([id, runner]) => ({ id, ...runner.snapshot() }));
-        return res.json({ ...this.slsk.nativeDecisions(progress), batches, queuedSearches: this.queuedSearches() });
+        const retryPages = [...this.nativeRetrySelections].map(([id, selection]) => ({ id, ...selection.snapshot() }))
+          .filter(page => page.failures.length > 0);
+        return res.json({ ...this.slsk.nativeDecisions(progress), batches, retryPages, queuedSearches: this.queuedSearches() });
       });
       app.put('/native-decisions/:id', (req, res) => {
         return this.slsk.answerNativeDecision(req.params.id, req.body)
@@ -156,7 +165,14 @@ class Server {
       this.queryTickets = new QueryTickets((...args) => this.slsk.searchQuery(...args));
       app.put('/query-tickets/:id', (req, res) => {
         if (this.shuttingDown) return res.status(503).json({ error: 'The worker is stopping.' });
-        const reply = this.queryTickets.start(req.params.id, req.body);
+        let owner;
+        if (req.body?.decisionId != null) {
+          if (typeof req.body.decisionId !== 'string' || !decisionId.test(req.body.decisionId))
+            return res.status(400).json({ error: 'Invalid match decision reference.' });
+          owner = this.slsk.decisionSignal(req.body.decisionId);
+          if (!owner) return res.status(404).json({ error: 'The matching request has ended.' });
+        }
+        const reply = this.queryTickets.start(req.params.id, req.body, owner);
         return res.status(reply.status).json(reply.value);
       });
       app.get('/query-tickets/:id', (req, res) => {
@@ -461,8 +477,9 @@ class Server {
       try {
         await processTracks(req.body.tracks, runner);
         if (!signal.aborted) {
-          const retryRows = job.tracks.filter(row => row.done && row.retryable === true && (row.retryPass || 0) < 1);
-          if (retryRows.length) {
+          const retryRows = this.nativeSearchDecisions ? await this.selectNativeRetries(job, signal)
+            : job.tracks.filter(row => row.done && row.retryable === true && (row.retryPass || 0) < 1);
+          if (!signal.aborted && retryRows.length) {
             this.status.log('info', `${job.playlistName}: retrying ${retryRows.length} peer/transfer failures after the first pass.`, job.id);
             for (const row of retryRows) {
               row.done = false; row.state = 'queued'; row.percent = null; row.message = 'Queued for an automatic retry pass.'; row.retryPass = (row.retryPass || 0) + 1;
@@ -624,6 +641,18 @@ class Server {
   queuedSearches() {
     const queued = this.slsk.getStatus?.()?.searches?.queued;
     return Number.isSafeInteger(queued) && queued > 0 ? queued : 0;
+  }
+
+  async selectNativeRetries(job, signal) {
+    const failures = job.tracks.filter(row => row.done && row.errorCode && !row.retryPass && !this.skippedSongs.has(row.uri));
+    if (!failures.length || signal.aborted) return [];
+    const id = crypto.randomUUID().replaceAll('-', '');
+    const selection = new NativeRetrySelection(failures, signal);
+    this.nativeRetrySelections.set(id, selection);
+    try {
+      const rows = await selection.result;
+      return rows.filter(row => !this.skippedSongs.has(row.uri));
+    } finally { this.nativeRetrySelections.delete(id); }
   }
 
   nativeWorkError() {

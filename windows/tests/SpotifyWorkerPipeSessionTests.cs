@@ -200,15 +200,25 @@ public sealed class SpotifyWorkerPipeSessionTests
         Assert.AreEqual(0, (await Poll(grant with { From = 1 })).GetArrayLength());
         Assert.AreEqual("synthetic preserved bytes", File.ReadAllText(Path.Combine(directory, "Fixture - Admission 1.mp3")));
 
-        // Return synthetic decisions in reverse order so only the retryable row belongs to the next pass.
-        var retries = await api.StartDownloadAsync(playlist with { Id = "retry-fixture" }, tracks[..2], ".mp3", 2,
+        // Complete out of order so only C#'s choice, in playlist order, can become a retry pass.
+        var retries = await api.StartDownloadAsync(playlist with { Id = "retry-fixture" }, tracks, ".mp3", 3,
             existingAction: "download", cancellationToken: token);
         var firstPass = (await Poll())[0].GetProperty("id").GetString()!;
-        await Poll(new SpotifyNativeBatchPlan(firstPass, 0, 2, 2));
-        var requests = await WaitForNativeRequestsAsync(client, 2, token);
+        await Poll(new SpotifyNativeBatchPlan(firstPass, 0, 3, 3));
+        var requests = await WaitForNativeRequestsAsync(client, 3, token);
         string Title(JsonElement request) => request.GetProperty("track").GetProperty("title").GetString()!;
+        await FailNativeDecisionAsync(client, requests.Single(request => Title(request) == tracks[2].Title), "PEERS_BUSY", token);
         await FailNativeDecisionAsync(client, requests.Single(request => Title(request) == tracks[1].Title), "NOT_FOUND", token);
         await FailNativeDecisionAsync(client, requests.Single(request => Title(request) == tracks[0].Title), "PEERS_BUSY", token);
+        var page = await WaitForRetryPageAsync(client, token);
+        var plan = SpotifyNativeBatchPlanner.PlanRetries(page);
+        CollectionAssert.AreEqual(new[] { 0, 2 }, plan.Indices);
+        Assert.AreEqual(1, (await PollDecisionsWithRetriesAsync(client, token, [plan with { Indices = [20] }]))
+            .GetProperty("retryPages").GetArrayLength(), "A claim cannot introduce a row from outside the frozen page.");
+        await api.SetSkippedAsync(tracks[2], true, token);
+        await PollDecisionsWithRetriesAsync(client, token, [plan]);
+        await PollDecisionsWithRetriesAsync(client, token, [plan]);
+
         JsonElement retry;
         while (true)
         {
@@ -225,14 +235,51 @@ public sealed class SpotifyWorkerPipeSessionTests
         await Poll(new SpotifyNativeBatchPlan(retry.GetProperty("id").GetString()!, 0, 1, 2));
         var retained = (await WaitForNativeRequestsAsync(client, 1, token)).Single();
         Assert.AreEqual(tracks[0].Title, Title(retained));
-        await FailNativeDecisionAsync(client, retained, "NOT_FOUND", token);
+        await FailNativeDecisionAsync(client, retained, "PEERS_BUSY", token);
         Assert.AreEqual("completed", (await monitor.WaitForCompletionAsync(retries, api.GetJobAsync, cancellationToken: token)).State);
+        Assert.AreEqual(0, (await PollDecisionsAsync(client, token)).GetProperty("retryPages").GetArrayLength(),
+            "A retryable failure on the second pass cannot create a third pass.");
+
+        var cancel = await api.StartDownloadAsync(playlist with { Id = "cancel-retry-fixture" }, tracks[..1], ".mp3", 1,
+            existingAction: "download", cancellationToken: token);
+        var cancelPass = (await Poll())[0].GetProperty("id").GetString()!;
+        await Poll(new SpotifyNativeBatchPlan(cancelPass, 0, 1, 1));
+        await FailNativeDecisionAsync(client, (await WaitForNativeRequestsAsync(client, 1, token)).Single(), "PEERS_BUSY", token);
+        page = await WaitForRetryPageAsync(client, token);
+        await api.CancelAsync(cancel.Id, token);
+        var cancelled = await monitor.WaitForCompletionAsync(cancel, api.GetJobAsync, cancellationToken: token);
+        Assert.AreEqual("cancelled", cancelled.State);
+        var afterCancel = await PollDecisionsWithRetriesAsync(client, token, [SpotifyNativeBatchPlanner.PlanRetries(page)]);
+        Assert.AreEqual(0, afterCancel.GetProperty("retryPages").GetArrayLength());
+        Assert.AreEqual(0, afterCancel.GetProperty("batches").GetArrayLength());
+        Assert.AreEqual(0, afterCancel.GetProperty("requests").GetArrayLength());
     }
 
-    private static async Task<JsonElement> PollDecisionsAsync(HttpClient client, CancellationToken token, params SpotifyNativeBatchPlan[] plans)
+    private static Task<JsonElement> PollDecisionsAsync(HttpClient client, CancellationToken token, params SpotifyNativeBatchPlan[] plans) =>
+        PollDecisionsWithRetriesAsync(client, token, [], plans);
+
+    private static async Task<SpotifyNativeRetryPage> WaitForRetryPageAsync(HttpClient client, CancellationToken token)
+    {
+        var wait = Stopwatch.StartNew();
+        while (wait.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            var inbox = await PollDecisionsAsync(client, token);
+            var pages = inbox.GetProperty("retryPages");
+            if (pages.GetArrayLength() == 1)
+            {
+                Assert.AreEqual(0, inbox.GetProperty("batches").GetArrayLength(), "A retry pass requires a native selection.");
+                return pages[0].Deserialize<SpotifyNativeRetryPage>(JsonSerializerOptions.Web)!;
+            }
+            await Task.Delay(20, token);
+        }
+        throw new TimeoutException("The worker did not offer the completed failures for native retry planning.");
+    }
+
+    private static async Task<JsonElement> PollDecisionsWithRetriesAsync(HttpClient client, CancellationToken token,
+        SpotifyNativeRetryPlan[] retryPlans, params SpotifyNativeBatchPlan[] plans)
     {
         using var reply = await client.PostAsJsonAsync(new Uri(SpotifyWorkerApiClient.WorkerRoot, "native-decisions/poll"),
-            new { progress = Array.Empty<object>(), batchPlans = plans }, token);
+            new { progress = Array.Empty<object>(), batchPlans = plans, retryPlans }, token);
         reply.EnsureSuccessStatusCode();
         return await reply.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: token);
     }
@@ -321,7 +368,11 @@ public sealed class SpotifyWorkerPipeSessionTests
             Assert.AreEqual("Massive Attack - Teardropx.mp3",
                 missingRequest.GetProperty("approvedSource").GetProperty("file").GetString());
             await FailNativeDecisionAsync(client, missingRequest, "NOT_FOUND", token);
+            var noRetry = SpotifyNativeBatchPlanner.PlanRetries(await WaitForRetryPageAsync(client, token));
+            Assert.AreEqual(0, noRetry.Indices.Length);
+            await PollDecisionsWithRetriesAsync(client, token, [noRetry]);
             var missingResult = await monitor.WaitForCompletionAsync(missing, api.GetJobAsync, cancellationToken: token);
+            Assert.AreEqual("completed", missingResult.State);
             Assert.AreEqual("not_found", missingResult.Tracks.Single().State);
             Assert.IsFalse(File.Exists(Path.Combine(outputFolder, "Massive Attack - Teardrop.mp3")));
             var stillPending = (await api.GetOverviewAsync(token)).Reviews.Single();
@@ -344,6 +395,27 @@ public sealed class SpotifyWorkerPipeSessionTests
             }
             Assert.AreEqual(0, (await api.GetOverviewAsync(token)).Reviews.Count);
 
+            var recover = await api.StartDownloadAsync(playlist,
+                [new("spotify:track:fixture-recovery", "Fixture retry", "Recovered song", "", 180_000)],
+                ".mp3", 1, cancellationToken: token);
+            var recovered = await monitor.WaitForCompletionAsync(recover, api.GetJobAsync, cancellationToken: token);
+            Assert.AreEqual("complete", recovered.Tracks.Single().State, "The running C# pump must plan the retry for SEARCH_INCOMPLETE.");
+            CollectionAssert.AreEqual(Enumerable.Repeat((byte)37, 48).ToArray(),
+                File.ReadAllBytes(Path.Combine(outputFolder, "Fixture retry - Recovered song.mp3")));
+
+            var pagedTracks = Enumerable.Range(1, 258).Select(index => new SpotifyPlaylistTrack(
+                "spotify:track:fixture-page" + index, "Fixture paged", "Page " + index, "", 180_000)).ToArray();
+            var paged = await api.StartDownloadAsync(playlist with { Id = "pages" }, pagedTracks, ".mp3", 20, cancellationToken: token);
+            var pagedResult = await monitor.WaitForCompletionAsync(paged, api.GetJobAsync, cancellationToken: token);
+            Assert.AreEqual("completed", pagedResult.State);
+            Assert.IsTrue(pagedResult.Tracks.All(track => track.State == "not_found"),
+                "All eligible first-pass interruptions must receive the terminal second-pass result.");
+            Assert.IsTrue(File.Exists(Path.Combine(root, "retry-page-reply-dropped.txt")),
+                "The fixture must drop the response after accepting the first full retry page.");
+            var playlistOrder = pagedTracks.Select(track => track.Title).ToArray();
+            CollectionAssert.AreEqual(playlistOrder.Concat(playlistOrder).ToArray(),
+                File.ReadLines(Path.Combine(root, "retry-page-attempts.jsonl")).Select(line => JsonSerializer.Deserialize<string>(line)).ToArray());
+
             var resume = Path.Combine(root, "resume-queries");
             File.Delete(resume);
             await queryBroker.SearchAsync(new("fixture restrict", TimeSpan.FromSeconds(1), Fresh: true), token);
@@ -362,7 +434,7 @@ public sealed class SpotifyWorkerPipeSessionTests
             File.WriteAllText(resume, "");
             await queryBroker.SearchAsync(new("fixture after cancellation", TimeSpan.FromSeconds(1)), token);
             Assert.IsFalse(File.ReadLines(Path.Combine(root, "queries.jsonl")).Any(line => line.Contains("Queued fixture Cancel me")));
-            Assert.AreEqual(3, File.ReadAllLines(transfers).Length, "A cancelled decision must never reach the transfer method.");
+            Assert.AreEqual(4, File.ReadAllLines(transfers).Length, "A cancelled decision must never reach the transfer method.");
             Assert.AreEqual(0, Directory.EnumerateFiles(outputFolder, "*.partial").Count());
 
             var reconnect = await api.StartDownloadAsync(playlist,
@@ -380,7 +452,7 @@ public sealed class SpotifyWorkerPipeSessionTests
             Assert.AreEqual("searching", (await api.GetJobAsync(reconnect.Id, token))?.Tracks[0].State);
             await api.CancelAsync(reconnect.Id, token);
             Assert.AreEqual("cancelled", (await monitor.WaitForCompletionAsync(reconnect, api.GetJobAsync, cancellationToken: token)).State);
-            Assert.AreEqual(3, File.ReadAllLines(transfers).Length);
+            Assert.AreEqual(4, File.ReadAllLines(transfers).Length);
         }
         finally
         {

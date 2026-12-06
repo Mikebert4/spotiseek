@@ -22,7 +22,7 @@ class QueryTickets {
       if (now - retiredAt >= idleMs) this.retired.delete(id);
   }
 
-  start(id, body) {
+  start(id, body, owner) {
     this.expire();
     const { query, timeoutMs, queueTimeoutMs, fresh } = body || {};
     if (!ticketId.test(id) || typeof query !== 'string' || !query.trim() ||
@@ -39,8 +39,11 @@ class QueryTickets {
 
     const controller = new AbortController();
     const now = this.clock();
-    const ticket = { controller, touched: now, state: { phase: 'waiting' } };
+    if (owner?.aborted) return { status: 404, value: { error: 'The matching request has ended.' } };
+    const abort = () => this.remove(id);
+    const ticket = { controller, owner, abort, touched: now, state: { phase: 'waiting' } };
     this.tickets.set(id, ticket);
+    owner?.addEventListener('abort', abort, { once: true });
     const active = () => !controller.signal.aborted;
     const consumer = {
       signal: controller.signal,
@@ -75,6 +78,7 @@ class QueryTickets {
     if (!ticketId.test(id)) return;
     const ticket = this.tickets.get(id);
     this.tickets.delete(id);
+    ticket?.owner?.removeEventListener('abort', ticket.abort);
     // A delayed PUT must not resurrect a ticket after a separate pipe lane cancels it.
     this.retired.delete(id);
     this.retired.set(id, this.clock());

@@ -72,6 +72,27 @@ test('ticket cap, explicit removal, and idle expiration do not leave query consu
   } finally { tickets.close(); }
 });
 
+test('retiring a match decision aborts its outstanding query without cancelling unrelated queries', async () => {
+  const owner = new AbortController();
+  const owned = id(), independent = id();
+  const signals = [];
+  const tickets = new QueryTickets((text, ms, fresh, { signal }) => {
+    signals.push(signal);
+    return new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  });
+  try {
+    assert.equal(tickets.start(owned, query, owner.signal).status, 202);
+    assert.equal(tickets.start(independent, query).status, 202);
+    await Promise.resolve();
+    assert.equal(signals.length, 2);
+    owner.abort();
+    assert.equal(tickets.read(owned), null);
+    assert.ok(signals[0].aborted);
+    assert.ok(!signals[1].aborted);
+    assert.equal(tickets.start(id(), query, owner.signal).status, 404);
+  } finally { tickets.close(); }
+});
+
 test('a query progresses while the only transfer slot is occupied', { timeout: 8000 }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spotifyseek-query-lane-'));
   const queryLog = path.join(root, 'queries.jsonl');

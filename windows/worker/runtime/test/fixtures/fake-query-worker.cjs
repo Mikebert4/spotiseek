@@ -40,6 +40,7 @@ class FakeSlsk {
           fixture('Library\\LUCO - Superstar.mp3', 210)
         ];
         if (req === 'Massive Attack Teardrop') results = [fixture('Massive Attack - Teardropx.mp3')];
+        if (req === 'Fixture retry Recovered song') results = [fixture('Fixture retry - Recovered song.mp3', 180)];
         if (req === 'Fixture reconnect Survival test') {
           this.client = null;
           onNetworkPause({ until: Date.now() + 20000, reason: 'Synthetic reconnect window', kind: 'connection', reconnect: false });
@@ -59,9 +60,20 @@ class FakeSlsk {
     };
     this.searcher = new TrackSearch(this.client, { pacer });
     this.busy = new Set();
+    this.pagedAttempts = new Set();
   }
 
   async download(artist, title, preference, directory, onTemporaryFile, onProgress, existingAction, options) {
+    if (artist === 'Fixture paged') {
+      const repeated = this.pagedAttempts.has(title);
+      this.pagedAttempts.add(title);
+      fs.appendFileSync(path.join(path.dirname(workerData.queryLog), 'retry-page-attempts.jsonl'), JSON.stringify(title) + '\n');
+      throw Object.assign(new Error('Synthetic paged failure.'), { code: repeated ? 'NOT_FOUND' : 'SEARCH_INCOMPLETE' });
+    }
+    if (artist === 'Fixture retry' && title === 'Recovered song' && !this.failedFirstPass) {
+      this.failedFirstPass = true;
+      throw Object.assign(new Error('Synthetic first-pass search was interrupted.'), { code: 'SEARCH_INCOMPLETE' });
+    }
     if (options.findMatch)
       return downloadSong({ client: this.client, searcher: { pacedQueues: true, find: options.findMatch },
         busy: this.busy, artist, title, preference, directory, onTemporaryFile, onProgress, existingAction, options });
