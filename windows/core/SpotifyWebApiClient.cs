@@ -12,6 +12,8 @@ public sealed class SpotifyPlaylistTrack(string uri, string artist, string title
     private string _status = "Ready";
     private int? _percent;
     private string _message = string.Empty;
+    private bool _isSkipped;
+    private string? _fileRevision;
     public event PropertyChangedEventHandler? PropertyChanged;
     public string Uri { get; set; } = uri;
     public string Artist { get; set; } = artist;
@@ -22,6 +24,30 @@ public sealed class SpotifyPlaylistTrack(string uri, string artist, string title
     public string Status { get => _status; set { if (_status != value) { _status = value; OnPropertyChanged(); } } }
     public int? Percent { get => _percent; set { if (_percent != value) { _percent = value; OnPropertyChanged(); } } }
     public string Message { get => _message; set { if (_message != value) { _message = value; OnPropertyChanged(); } } }
+    public string? FileRevision
+    {
+        get => _fileRevision;
+        set
+        {
+            if (_fileRevision == value) return;
+            _fileRevision = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasFileRevision));
+        }
+    }
+    public bool HasFileRevision => !string.IsNullOrWhiteSpace(FileRevision);
+    public bool IsSkipped
+    {
+        get => _isSkipped;
+        set
+        {
+            if (_isSkipped == value) return;
+            _isSkipped = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(SkipButtonText));
+        }
+    }
+    public string SkipButtonText => IsSkipped ? "Unskip" : "Skip";
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null) => PropertyChanged?.Invoke(this, new(propertyName));
 }
 

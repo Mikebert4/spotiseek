@@ -51,6 +51,29 @@ try {
         throw "Unexpected no-backend smoke status '$($status.Current.Name)'."
     }
 
+    foreach ($automationId in @('ChooseDownloadFolder', 'ParallelDownloadsPicker', 'FileTypePicker', 'ExistingActionPicker')) {
+        $controlCondition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+            $automationId)
+        $control = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $controlCondition)
+        if ($null -eq $control) {
+            throw "The native settings control '$automationId' is missing from the UI Automation tree."
+        }
+        if ($control.Current.IsEnabled) {
+            throw "The no-backend smoke mode unexpectedly left '$automationId' enabled."
+        }
+    }
+
+    foreach ($automationId in @('NeedsCheckingHeader', 'NeedsCheckingList', 'ActivityList')) {
+        $controlCondition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+            $automationId)
+        $control = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $controlCondition)
+        if ($null -eq $control) {
+            throw "The native review/activity control '$automationId' is missing from the UI Automation tree."
+        }
+    }
+
     if (-not $process.CloseMainWindow()) {
         throw 'Windows did not accept a close request for the native app window.'
     }
@@ -58,7 +81,7 @@ try {
         throw "SpotifySeek did not exit within $ShutdownTimeoutSeconds seconds after its window was closed."
     }
 
-    Write-Output 'PASS: native window, accessible test status and window-close exit without loading credentials or starting the backend.'
+    Write-Output 'PASS: native window, accessible status, settings, review/activity controls and window-close exit without loading credentials or starting the backend.'
     exit 0
 }
 catch {

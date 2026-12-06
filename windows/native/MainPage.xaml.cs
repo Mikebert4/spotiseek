@@ -18,12 +18,31 @@ public sealed partial class MainPage : Page
     public event Action<object?, SpotifyPlaylist>? PlaylistSelectionRequested;
     public event EventHandler? StartDownloadRequested;
     public event EventHandler? CancelDownloadRequested;
+    public event EventHandler? ChooseDownloadFolderRequested;
+    public event Action<object?, SpotifyDownloadOptions>? DownloadOptionsChanged;
+    public event Action<object?, SpotifyPlaylistTrack, bool>? SkipTrackRequested;
+    public event Action<object?, SpotifyWorkerMatchReview>? ReviewRequested;
+    public event Action<object?, SpotifyPlaylistTrack>? WrongVersionRequested;
     public System.Collections.ObjectModel.ObservableCollection<SpotifyPlaylistTrack> Tracks { get; } = [];
+    public System.Collections.ObjectModel.ObservableCollection<SpotifyWorkerSkippedTrack> SkippedSongs { get; } = [];
+    public System.Collections.ObjectModel.ObservableCollection<SpotifyWorkerMatchReview> MatchReviews { get; } = [];
+    public System.Collections.ObjectModel.ObservableCollection<SpotifyWorkerActivity> Activity { get; } = [];
     private readonly Dictionary<string, ComboBoxItem> _playlistItems = new(StringComparer.Ordinal);
+    private bool _suppressDownloadOptionsChanged;
+    private bool _hasDownloadPreview;
+    private string? _selectedWorkerPlaylistId;
+    private string? _activityWorkerStartedAt;
+    private readonly SpotifySkippedSongsSnapshotGate _skippedSongsState = new();
 
     public MainPage()
     {
         InitializeComponent();
+        for (var count = 1; count <= 20; count++)
+            ParallelDownloadsPicker.Items.Add(new ComboBoxItem { Content = count.ToString(), Tag = count });
+        foreach (var (label, tag) in new[] { ("MP3", ".mp3"), ("FLAC", ".flac"), ("M4A", ".m4a"), ("AIFF", ".aiff") })
+            FileTypePicker.Items.Add(new ComboBoxItem { Content = label, Tag = tag });
+        foreach (var (label, tag) in new[] { ("Copy known local file", "copy"), ("Skip known local file", "skip"), ("Download again", "download") })
+            ExistingActionPicker.Items.Add(new ComboBoxItem { Content = label, Tag = tag });
         var logoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "SpotifySeekLogo.png");
         SpotifySeekLogo.Source = new BitmapImage(new Uri(logoPath));
     }
@@ -45,6 +64,8 @@ public sealed partial class MainPage : Page
         WorkerStateText.Text = "Download engine: smoke-test-only";
         RetryWorkerButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         ConnectSpotifyButton.IsEnabled = false;
+        PlaylistPicker.IsEnabled = false;
+        SetDownloadSettingsEnabled(false);
     }
 
     public void SetSpotifyConnectEnabled(bool enabled)
@@ -94,10 +115,12 @@ public sealed partial class MainPage : Page
 
     public void SetSpotifyPlaylists(IReadOnlyList<SpotifyPlaylist> playlists)
     {
+        _selectedWorkerPlaylistId = null;
         _playlistItems.Clear();
         PlaylistPicker.Items.Clear();
         Tracks.Clear();
         PlaylistTracks.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        _hasDownloadPreview = false;
         StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
@@ -128,9 +151,11 @@ public sealed partial class MainPage : Page
 
     public void SetPlaylistLoading(SpotifyPlaylist playlist)
     {
+        _selectedWorkerPlaylistId = playlist.IsLikedSongs ? "__liked_songs__" : playlist.Id;
         PlaylistLoadStatus.Text = "Loading the latest tracks for “" + playlist.Name + "”…";
         Tracks.Clear();
         PlaylistTracks.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        _hasDownloadPreview = false;
         StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
@@ -138,6 +163,7 @@ public sealed partial class MainPage : Page
 
     public void SetPlaylistTracksLoaded(SpotifyPlaylist playlist, IReadOnlyList<SpotifyPlaylistTrack> tracks)
     {
+        _selectedWorkerPlaylistId = playlist.IsLikedSongs ? "__liked_songs__" : playlist.Id;
         if (_playlistItems.TryGetValue(playlist.Id, out var item))
             item.Content = "✓  " + playlist.Name + "  ·  " + tracks.Count + " tracks";
         Tracks.Clear();
@@ -152,13 +178,15 @@ public sealed partial class MainPage : Page
 
     public void SetWorkerPreview(SpotifyWorkerPreview preview)
     {
+        _hasDownloadPreview = true;
         for (var index = 0; index < Tracks.Count; index++)
         {
             var row = preview.Rows.FirstOrDefault(item => item.Id == index.ToString());
             if (row is null) continue;
-            Tracks[index].Status = row.State;
+            Tracks[index].Status = Tracks[index].IsSkipped ? "skipped" : row.State;
             Tracks[index].Percent = row.Percent;
-            Tracks[index].Message = row.Message;
+            Tracks[index].Message = Tracks[index].IsSkipped ? "Saved choice: this song will be skipped." : row.Message;
+            Tracks[index].FileRevision = row.FileRevision;
         }
         DownloadDestinationText.Text = "Playlist folder: " + preview.Directory;
         DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
@@ -178,20 +206,64 @@ public sealed partial class MainPage : Page
         ApplyJobSnapshot(job);
     }
 
-    public void ApplyJobSnapshot(SpotifyWorkerJobSnapshot job)
+    public void ApplyJobSnapshot(SpotifyWorkerJobSnapshot job, bool allowIndexFallback = true)
     {
+        if (job.PlaylistId != _selectedWorkerPlaylistId) return;
+        if (!allowIndexFallback)
+        {
+            var trackStates = SpotifyWorkerPlaylistSnapshotMapper.Map(new[] { job },
+                _selectedWorkerPlaylistId, Tracks.Select(track => track.Uri));
+            foreach (var track in Tracks)
+                if (trackStates.TryGetValue(track.Uri, out var state)) ApplyTrackStatus(track, state);
+            return;
+        }
+
         for (var index = 0; index < Tracks.Count; index++)
         {
             var row = job.Tracks.FirstOrDefault(item => item.Id == index.ToString());
-            if (row is null) continue;
-            Tracks[index].Status = row.State;
-            Tracks[index].Percent = row.Percent;
-            Tracks[index].Message = row.Message;
+            if (row is not null) ApplyTrackStatus(Tracks[index], row);
         }
-        PlaylistLoadStatus.Text = job.State is "running" or "cancelling"
-            ? $"{job.Processed} of {job.Total} songs processed."
-            : $"Batch {job.State}: {job.Processed} of {job.Total} songs processed.";
+        SetJobSummary(job);
     }
+
+    private static void ApplyTrackStatus(SpotifyPlaylistTrack track, SpotifyWorkerTrackStatus row)
+    {
+        track.Status = row.State;
+        track.Percent = row.Percent;
+        track.Message = row.Message;
+        track.FileRevision = row.FileRevision;
+    }
+
+    public void SetWorkerOverview(SpotifyWorkerOverview overview)
+    {
+        var incomingReviews = overview.Reviews.OrderBy(review => review.CreatedAt, StringComparer.Ordinal).ToArray();
+        var reviewIds = incomingReviews.Select(review => review.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var stale in MatchReviews.Where(review => !reviewIds.Contains(review.Id)).ToArray())
+            MatchReviews.Remove(stale);
+        foreach (var review in incomingReviews)
+            if (!MatchReviews.Any(existing => existing.Id == review.Id)) MatchReviews.Add(review);
+        NeedsCheckingHeader.Text = "Needs checking (" + MatchReviews.Count + ")";
+        NeedsCheckingEmptyText.Visibility = MatchReviews.Count == 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+        NeedsCheckingList.Visibility = MatchReviews.Count > 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+        if (_activityWorkerStartedAt != overview.StartedAt)
+        {
+            Activity.Clear();
+            _activityWorkerStartedAt = overview.StartedAt;
+        }
+        var incomingActivity = overview.Activity.OrderBy(entry => entry.Id).TakeLast(100).ToArray();
+        var activityIds = incomingActivity.Select(entry => entry.Id).ToHashSet();
+        foreach (var stale in Activity.Where(entry => !activityIds.Contains(entry.Id)).ToArray())
+            Activity.Remove(stale);
+        foreach (var entry in incomingActivity)
+            if (!Activity.Any(existing => existing.Id == entry.Id)) Activity.Add(entry);
+        ActivityEmptyText.Text = "No recent activity.";
+        ActivityEmptyText.Visibility = Activity.Count > 0 ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
+    }
+
+    private void SetJobSummary(SpotifyWorkerJobSnapshot job) => PlaylistLoadStatus.Text = job.State is "running" or "cancelling"
+        ? $"{job.Processed} of {job.Total} songs processed."
+        : $"Batch {job.State}: {job.Processed} of {job.Total} songs processed.";
 
     public void SetDownloadFinished(SpotifyWorkerJobSnapshot job)
     {
@@ -210,7 +282,7 @@ public sealed partial class MainPage : Page
         ConnectSpotifyButton.IsEnabled = true;
         CancelDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         StartDownloadButton.Visibility = Tracks.Count > 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
-        StartDownloadButton.IsEnabled = Tracks.Count > 0;
+        StartDownloadButton.IsEnabled = Tracks.Count > 0 && _hasDownloadPreview;
         PlaylistLoadStatus.Text = detail;
     }
 
@@ -225,14 +297,93 @@ public sealed partial class MainPage : Page
     {
         StartDownloadButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         StartDownloadButton.IsEnabled = false;
+        _hasDownloadPreview = false;
         DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         PlaylistLoadStatus.Text = "Could not check local files: " + detail;
     }
 
     public void SetDownloadLocation(string parentFolder) => DownloadDestinationText.Text = "Playlist folder: " + parentFolder;
 
+    public void SetWorkerSettings(SpotifyWorkerSettings settings, SpotifyNativePreferences preferences)
+    {
+        DownloadParentFolderText.Text = settings.ParentFolder;
+        _suppressDownloadOptionsChanged = true;
+        try
+        {
+            ParallelDownloadsPicker.SelectedItem = ParallelDownloadsPicker.Items
+                .OfType<ComboBoxItem>().FirstOrDefault(item => item.Tag is int value && value == settings.ParallelDownloads);
+            FileTypePicker.SelectedItem = FileTypePicker.Items
+                .OfType<ComboBoxItem>().FirstOrDefault(item => Equals(item.Tag, preferences.FileTypePreference));
+            ExistingActionPicker.SelectedItem = ExistingActionPicker.Items
+                .OfType<ComboBoxItem>().FirstOrDefault(item => Equals(item.Tag, preferences.ExistingAction));
+        }
+        finally { _suppressDownloadOptionsChanged = false; }
+        ChooseDownloadFolderButton.IsEnabled = true;
+        ParallelDownloadsPicker.IsEnabled = true;
+        FileTypePicker.IsEnabled = true;
+        ExistingActionPicker.IsEnabled = true;
+    }
+
+    public SpotifyDownloadOptions? GetDownloadOptions()
+    {
+        if (ParallelDownloadsPicker.SelectedItem is not ComboBoxItem { Tag: int parallel } ||
+            FileTypePicker.SelectedItem is not ComboBoxItem { Tag: string format } ||
+            ExistingActionPicker.SelectedItem is not ComboBoxItem { Tag: string action }) return null;
+        return new(format, action, parallel);
+    }
+
+    public void SetSkippedSongs(SpotifyWorkerSkipSnapshot snapshot)
+    {
+        if (!_skippedSongsState.TryApply(snapshot)) return;
+        var skippedSongs = snapshot.Tracks;
+        SkippedSongs.Clear();
+        foreach (var song in skippedSongs) SkippedSongs.Add(song);
+        SkippedSongsHeader.Text = "Skipped songs (" + skippedSongs.Count + ")";
+        SkippedSongsHeader.Visibility = skippedSongs.Count > 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+        SkippedSongsList.Visibility = skippedSongs.Count > 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+        var skippedUris = skippedSongs.Select(song => song.Uri).ToHashSet(StringComparer.Ordinal);
+        foreach (var track in Tracks)
+        {
+            track.IsSkipped = skippedUris.Contains(track.Uri);
+            if (track.IsSkipped)
+            {
+                track.Status = "skipped";
+                track.Message = "Saved choice: this song will be skipped.";
+            }
+            else if (track.Status == "skipped")
+            {
+                track.Status = "Ready";
+                track.Message = string.Empty;
+            }
+        }
+    }
+
+    public void SetDownloadOptionsFailure(string detail) => PlaylistLoadStatus.Text = "Could not save download settings: " + detail;
+
+    public void SetFolderSelectionEnabled(bool enabled) => ChooseDownloadFolderButton.IsEnabled = enabled;
+
+    public void SetDownloadSettingsEnabled(bool enabled)
+    {
+        ChooseDownloadFolderButton.IsEnabled = enabled;
+        ParallelDownloadsPicker.IsEnabled = enabled;
+        FileTypePicker.IsEnabled = enabled;
+        ExistingActionPicker.IsEnabled = enabled;
+        StartDownloadButton.IsEnabled = enabled && Tracks.Count > 0 && _hasDownloadPreview;
+    }
+
+    public void SetSkipOperationFailure(string detail) => PlaylistLoadStatus.Text = "Could not save skip choice: " + detail;
+
+    public void SetReviewFailure(string detail) => PlaylistLoadStatus.Text = "Could not update this match: " + detail;
+
+    public void SetActivityFailure(string detail)
+    {
+        ActivityEmptyText.Text = detail;
+        ActivityEmptyText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+    }
+
     public void SetPlaylistUnavailable(SpotifyPlaylist playlist)
     {
+        _selectedWorkerPlaylistId = playlist.IsLikedSongs ? "__liked_songs__" : playlist.Id;
         if (_playlistItems.TryGetValue(playlist.Id, out var item))
             item.Content = playlist.IsLikedSongs
                 ? "⚠  Liked Songs  ·  permission needed"
@@ -310,4 +461,39 @@ public sealed partial class MainPage : Page
 
     private void OnStartDownloadClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args) => StartDownloadRequested?.Invoke(this, EventArgs.Empty);
     private void OnCancelDownloadClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args) => CancelDownloadRequested?.Invoke(this, EventArgs.Empty);
+
+    private void OnChooseDownloadFolderClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args) => ChooseDownloadFolderRequested?.Invoke(this, EventArgs.Empty);
+
+    private void OnDownloadOptionsChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (!_suppressDownloadOptionsChanged && GetDownloadOptions() is { } options)
+            DownloadOptionsChanged?.Invoke(this, options);
+    }
+
+    private void OnSkipTrackClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args)
+    {
+        if (sender is Button { Tag: SpotifyPlaylistTrack track })
+            SkipTrackRequested?.Invoke(this, track, !track.IsSkipped);
+    }
+
+    private void OnWrongVersionClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args)
+    {
+        if (sender is Button { Tag: SpotifyPlaylistTrack { HasFileRevision: true } track })
+            WrongVersionRequested?.Invoke(this, track);
+    }
+
+    private void OnReviewMatchClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args)
+    {
+        if (sender is Button { Tag: SpotifyWorkerMatchReview review })
+            ReviewRequested?.Invoke(this, review);
+    }
+
+    private void OnUnskipSavedTrackClick(object sender, Microsoft.UI.Xaml.RoutedEventArgs args)
+    {
+        if (sender is Button { Tag: SpotifyWorkerSkippedTrack skipped } &&
+            Tracks.FirstOrDefault(track => track.Uri == skipped.Uri) is { } track)
+            SkipTrackRequested?.Invoke(this, track, false);
+        else if (sender is Button { Tag: SpotifyWorkerSkippedTrack entry })
+            SkipTrackRequested?.Invoke(this, new SpotifyPlaylistTrack(entry.Uri, entry.Artist, entry.Title, string.Empty, 0), false);
+    }
 }

@@ -4,9 +4,77 @@ using System.Text.Json.Serialization;
 
 namespace SpotifySeek.Native.Core;
 
-public sealed record SpotifyWorkerTrackStatus(string Id, string State, int? Percent, string Message);
+public sealed record SpotifyWorkerTrackStatus(string Id, string State, int? Percent, string Message, string? ReviewId = null, string? FileRevision = null, string? Uri = null);
 public sealed record SpotifyWorkerPreview(IReadOnlyList<SpotifyWorkerTrackStatus> Rows, string Directory);
-public sealed record SpotifyWorkerSettings(string ParentFolder, int ParallelDownloads);
+public sealed record SpotifyWorkerSettings(string ParentFolder, int ParallelDownloads, long Revision = 0);
+public sealed record SpotifyWorkerSkipSnapshot(long Revision, IReadOnlyList<SpotifyWorkerSkippedTrack> Tracks);
+public sealed class SpotifyWorkerSkippedTrack(string uri, string artist, string title, string? skippedAt)
+{
+    public string Uri { get; set; } = uri;
+    public string Artist { get; set; } = artist;
+    public string Title { get; set; } = title;
+    public string? SkippedAt { get; set; } = skippedAt;
+}
+public sealed record SpotifyWorkerReviewCandidate(string Id, string ReviewId, string File, double? Duration, int? Score, string Reason);
+public sealed class SpotifyWorkerMatchReview(
+    string id,
+    string uri,
+    string artist,
+    string title,
+    string playlistId,
+    string playlistName,
+    string preference,
+    string directory,
+    string createdAt,
+    IReadOnlyList<SpotifyWorkerReviewCandidate> candidates)
+{
+    public string Id { get; set; } = id;
+    public string Uri { get; set; } = uri;
+    public string Artist { get; set; } = artist;
+    public string Title { get; set; } = title;
+    public string PlaylistId { get; set; } = playlistId;
+    public string PlaylistName { get; set; } = playlistName;
+    public string Preference { get; set; } = preference;
+    public string Directory { get; set; } = directory;
+    public string CreatedAt { get; set; } = createdAt;
+    public IReadOnlyList<SpotifyWorkerReviewCandidate> Candidates { get; set; } = candidates;
+    public string TrackLabel => Artist + " — " + Title;
+    public string CandidateSummary => Candidates.Count == 0
+        ? "No saved suggestions are available."
+        : string.Join(Environment.NewLine, Candidates.Select(candidate =>
+            (candidate.Score is int score ? score + "% · " : string.Empty) + candidate.File +
+            (string.IsNullOrWhiteSpace(candidate.Reason) ? string.Empty : " · " + candidate.Reason)));
+}
+public sealed class SpotifyWorkerActivity(long id, string timestamp, string level, string message, string? jobId)
+{
+    public long Id { get; set; } = id;
+    public string Timestamp { get; set; } = timestamp;
+    public string Level { get; set; } = level;
+    public string Message { get; set; } = message;
+    public string? JobId { get; set; } = jobId;
+    public string Header => Timestamp + " · " + Level;
+}
+public sealed record SpotifyWorkerOverview(
+    IReadOnlyList<SpotifyWorkerJobSnapshot> Jobs,
+    IReadOnlyList<SpotifyWorkerMatchReview> Reviews,
+    IReadOnlyList<SpotifyWorkerActivity> Activity,
+    string StartedAt = "");
+
+/// <summary>Keeps delayed skip responses from replacing a newer confirmed view.</summary>
+public sealed class SpotifySkippedSongsSnapshotGate
+{
+    public SpotifyWorkerSkipSnapshot Current { get; private set; } = new(0, []);
+    private bool _hasSnapshot;
+
+    public bool TryApply(SpotifyWorkerSkipSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (_hasSnapshot && snapshot.Revision < Current.Revision) return false;
+        Current = snapshot;
+        _hasSnapshot = true;
+        return true;
+    }
+}
 public sealed record SpotifyWorkerJobSnapshot(
     string Id,
     string PlaylistId,
@@ -60,7 +128,48 @@ public sealed class SpotifyWorkerApiClient(HttpClient? httpClient = null)
         using var response = await _httpClient.GetAsync(new Uri(WorkerRoot, "settings"), cancellationToken).ConfigureAwait(false);
         using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
         var root = json.RootElement;
-        return new(ReadString(root, "parentFolder"), ReadInt(root, "parallelDownloads"));
+        return new(ReadString(root, "parentFolder"), ReadInt(root, "parallelDownloads"), ReadLong(root, "revision"));
+    }
+
+    public async Task<SpotifyWorkerSettings> UpdateSettingsAsync(SpotifyWorkerSettings settings, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (string.IsNullOrWhiteSpace(settings.ParentFolder) || !Path.IsPathFullyQualified(settings.ParentFolder))
+            throw new ArgumentException("Choose a download folder using its full path.", nameof(settings));
+        if (settings.ParallelDownloads is < 1 or > 20) throw new ArgumentOutOfRangeException(nameof(settings));
+        using var response = await _httpClient.PutAsJsonAsync(new Uri(WorkerRoot, "settings"), new
+        {
+            parentFolder = settings.ParentFolder,
+            parallelDownloads = settings.ParallelDownloads
+        }, JsonOptions, cancellationToken).ConfigureAwait(false);
+        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
+        return new(ReadString(root, "parentFolder"), ReadInt(root, "parallelDownloads"), ReadLong(root, "revision"));
+    }
+
+    public async Task<SpotifyWorkerSkipSnapshot> GetSkippedSongsAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await _httpClient.GetAsync(new Uri(WorkerRoot, "skips"), cancellationToken).ConfigureAwait(false);
+        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        if (!json.RootElement.TryGetProperty("tracks", out var tracks) || tracks.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("The download worker returned a skipped-song list in an invalid format.");
+        return ReadSkipSnapshot(json.RootElement, tracks);
+    }
+
+    public async Task<SpotifyWorkerSkipSnapshot> SetSkippedAsync(SpotifyPlaylistTrack track, bool skipped, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        using var response = await _httpClient.PutAsJsonAsync(new Uri(WorkerRoot, "skips"), new
+        {
+            uri = track.Uri,
+            artist = track.Artist,
+            title = track.Title,
+            skipped
+        }, JsonOptions, cancellationToken).ConfigureAwait(false);
+        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        if (!json.RootElement.TryGetProperty("tracks", out var tracks) || tracks.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("The download worker did not return the updated skipped-song list.");
+        return ReadSkipSnapshot(json.RootElement, tracks);
     }
 
     public async Task<SpotifyWorkerJobSnapshot> StartDownloadAsync(
@@ -106,6 +215,71 @@ public sealed class SpotifyWorkerApiClient(HttpClient? httpClient = null)
             if (ReadString(job, "id") == jobId) return ReadJob(job);
         }
         return null;
+    }
+
+    public async Task<SpotifyWorkerOverview> GetOverviewAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await _httpClient.GetAsync(new Uri(WorkerRoot, "status"), cancellationToken).ConfigureAwait(false);
+        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
+        var jobs = root.TryGetProperty("jobs", out var jobsNode) && jobsNode.ValueKind == JsonValueKind.Array
+            ? jobsNode.EnumerateArray().Select(ReadJob).ToArray()
+            : [];
+        var reviews = root.TryGetProperty("matchReviews", out var reviewNodes) && reviewNodes.ValueKind == JsonValueKind.Array
+            ? reviewNodes.EnumerateArray().Select(ReadReview).ToArray()
+            : [];
+        var activity = root.TryGetProperty("logs", out var logNodes) && logNodes.ValueKind == JsonValueKind.Array
+            ? logNodes.EnumerateArray().Select(ReadActivity).ToArray()
+            : [];
+        return new(jobs, reviews, activity, ReadString(root, "startedAt"));
+    }
+
+    public async Task<SpotifyWorkerJobSnapshot> ApproveReviewAsync(string reviewId, string candidateId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reviewId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(candidateId);
+        using var response = await _httpClient.PostAsJsonAsync(new Uri(WorkerRoot,
+            "matches/" + Uri.EscapeDataString(reviewId) + "/approve"), new { candidateId }, JsonOptions, cancellationToken).ConfigureAwait(false);
+        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        if (!json.RootElement.TryGetProperty("job", out var job))
+            throw new InvalidDataException("The worker accepted the match without returning its download job.");
+        return ReadJob(job);
+    }
+
+    public async Task<SpotifyWorkerJobSnapshot> RejectReviewAsync(string reviewId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reviewId);
+        using var response = await _httpClient.PostAsJsonAsync(new Uri(WorkerRoot,
+            "matches/" + Uri.EscapeDataString(reviewId) + "/reject"), new { }, JsonOptions, cancellationToken).ConfigureAwait(false);
+        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        if (!json.RootElement.TryGetProperty("job", out var job))
+            throw new InvalidDataException("The worker accepted the re-search without returning its download job.");
+        return ReadJob(job);
+    }
+
+    public async Task<SpotifyWorkerJobSnapshot> FlagWrongVersionAsync(
+        SpotifyPlaylistTrack track,
+        SpotifyPlaylist playlist,
+        string fileTypePreference,
+        string expectedFileRevision,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        ArgumentNullException.ThrowIfNull(playlist);
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedFileRevision);
+        ValidateAudioFormat(fileTypePreference);
+        using var response = await _httpClient.PostAsJsonAsync(new Uri(WorkerRoot, "tracks/wrong-version"), new
+        {
+            track = ToWorkerTrack(track),
+            playlistId = playlist.IsLikedSongs ? "__liked_songs__" : playlist.Id,
+            playlistName = playlist.Name,
+            fileTypePreference,
+            expectedFileRevision
+        }, JsonOptions, cancellationToken).ConfigureAwait(false);
+        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        if (!json.RootElement.TryGetProperty("job", out var job))
+            throw new InvalidDataException("The worker accepted the wrong-version report without returning its retry job.");
+        return ReadJob(job);
     }
 
     public async Task CancelAsync(string jobId, CancellationToken cancellationToken = default)
@@ -164,15 +338,49 @@ public sealed class SpotifyWorkerApiClient(HttpClient? httpClient = null)
             tracks);
     }
 
+    private static SpotifyWorkerSkipSnapshot ReadSkipSnapshot(JsonElement root, JsonElement tracks) => new(
+        ReadLong(root, "revision"),
+        tracks.EnumerateArray().Select(item => new SpotifyWorkerSkippedTrack(
+            ReadString(item, "uri"), ReadString(item, "artist"), ReadString(item, "title"), ReadString(item, "skippedAt"))).ToArray());
+
     private static SpotifyWorkerTrackStatus ReadTrackStatus(JsonElement row) => new(
         ReadString(row, "id"),
         ReadString(row, "state"),
         row.TryGetProperty("percent", out var percent) && percent.ValueKind == JsonValueKind.Number && percent.TryGetInt32(out var value) ? value : null,
-        ReadString(row, "message"));
+        ReadString(row, "message"),
+        ReadString(row, "reviewId"),
+        ReadString(row, "fileRevision"),
+        ReadString(row, "uri"));
+
+    private static SpotifyWorkerMatchReview ReadReview(JsonElement review)
+    {
+        var id = ReadString(review, "id");
+        var candidates = review.TryGetProperty("candidates", out var candidateNodes) && candidateNodes.ValueKind == JsonValueKind.Array
+            ? candidateNodes.EnumerateArray().Select(candidate => new SpotifyWorkerReviewCandidate(
+                ReadString(candidate, "id"), id, ReadString(candidate, "file"), ReadDouble(candidate, "duration"),
+                ReadIntNullable(candidate, "score"), ReadString(candidate, "reason"))).ToArray()
+            : [];
+        return new(id, ReadString(review, "uri"), ReadString(review, "artist"), ReadString(review, "title"),
+            ReadString(review, "playlistId"), ReadString(review, "playlistName"), ReadString(review, "preference"),
+            ReadString(review, "directory"), ReadString(review, "createdAt"), candidates);
+    }
+
+    private static SpotifyWorkerActivity ReadActivity(JsonElement log) => new(
+        ReadLong(log, "id"), ReadString(log, "timestamp"), ReadString(log, "level"), ReadString(log, "message"),
+        ReadString(log, "jobId"));
 
     private static string ReadString(JsonElement root, string property) =>
         root.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? string.Empty : string.Empty;
 
     private static int ReadInt(JsonElement root, string property) =>
         root.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var parsed) ? parsed : 0;
+
+    private static long ReadLong(JsonElement root, string property) =>
+        root.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var parsed) ? parsed : 0;
+
+    private static int? ReadIntNullable(JsonElement root, string property) =>
+        root.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var parsed) ? parsed : null;
+
+    private static double? ReadDouble(JsonElement root, string property) =>
+        root.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var parsed) ? parsed : null;
 }

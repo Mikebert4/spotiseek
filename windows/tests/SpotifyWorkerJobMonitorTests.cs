@@ -62,6 +62,31 @@ public sealed class SpotifyWorkerJobMonitorTests
         Assert.AreEqual(1, calls);
     }
 
+    [TestMethod]
+    public async Task SendsProgressAndTransientErrorsThroughTheSuppliedDispatcher()
+    {
+        var callbacks = new Queue<Action>();
+        var observed = new List<string>();
+        var calls = 0;
+        var monitor = new SpotifyWorkerJobMonitor(TimeSpan.Zero);
+
+        await monitor.WaitForCompletionAsync(Job("running", 0), (_, _) =>
+        {
+            calls++;
+            if (calls == 1) throw new HttpRequestException("Synthetic timeout");
+            if (calls == 2) return Task.FromResult<SpotifyWorkerJobSnapshot?>(Job("running", 0));
+            return Task.FromResult<SpotifyWorkerJobSnapshot?>(Job("completed", 1));
+        },
+        snapshot => observed.Add("update:" + snapshot.State),
+        error => observed.Add("error:" + error.Message),
+        dispatchCallback: callbacks.Enqueue);
+
+        Assert.AreEqual(0, observed.Count, "The monitor should enqueue callbacks instead of running UI work inline.");
+        Assert.AreEqual(3, callbacks.Count);
+        while (callbacks.TryDequeue(out var callback)) callback();
+        CollectionAssert.AreEqual(new[] { "error:Synthetic timeout", "update:running", "update:completed" }, observed);
+    }
+
     private static SpotifyWorkerJobSnapshot Job(string state, int processed) =>
         new("job-123", "playlist", "Playlist", state, 1, processed, []);
 }

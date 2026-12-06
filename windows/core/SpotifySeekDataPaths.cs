@@ -14,6 +14,7 @@ public sealed class SpotifySeekDataPaths
     public const string SearchPolicyName = "search-policy.json";
     public const string EncryptedCredentialsName = "settings.xml";
     public const string SpotifyTokenName = "spotify-token.dat";
+    public const string NativePreferencesName = "native-preferences.json";
 
     private SpotifySeekDataPaths(string root) => Root = root;
 
@@ -25,6 +26,7 @@ public sealed class SpotifySeekDataPaths
     public string SearchPolicy => Path.Combine(Root, SearchPolicyName);
     public string EncryptedCredentials => Path.Combine(Root, EncryptedCredentialsName);
     public string SpotifyToken => Path.Combine(Root, SpotifyTokenName);
+    public string NativePreferences => Path.Combine(Root, NativePreferencesName);
 
     public static SpotifySeekDataPaths FromArguments(string localAppData, IReadOnlyList<string>? arguments = null)
     {

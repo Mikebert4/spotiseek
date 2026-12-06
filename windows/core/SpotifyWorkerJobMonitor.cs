@@ -10,7 +10,8 @@ public sealed class SpotifyWorkerJobMonitor(TimeSpan? pollingInterval = null)
         Func<string, CancellationToken, Task<SpotifyWorkerJobSnapshot?>> readJob,
         Action<SpotifyWorkerJobSnapshot>? onUpdate = null,
         Action<Exception>? onTransientError = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<Action>? dispatchCallback = null)
     {
         ArgumentNullException.ThrowIfNull(initial);
         ArgumentNullException.ThrowIfNull(readJob);
@@ -28,22 +29,28 @@ public sealed class SpotifyWorkerJobMonitor(TimeSpan? pollingInterval = null)
             }
             catch (HttpRequestException exception) when (!cancellationToken.IsCancellationRequested)
             {
-                onTransientError?.Invoke(exception);
+                Dispatch(() => onTransientError?.Invoke(exception), dispatchCallback);
                 continue;
             }
             catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
             {
                 // HttpClient.Timeout also uses cancellation exceptions; only a
                 // caller-cancelled token signals application shutdown here.
-                onTransientError?.Invoke(exception);
+                Dispatch(() => onTransientError?.Invoke(exception), dispatchCallback);
                 continue;
             }
 
             if (latest is null)
                 throw new InvalidOperationException("The worker no longer has this batch in its status history.");
             current = latest;
-            onUpdate?.Invoke(current);
+            Dispatch(() => onUpdate?.Invoke(latest), dispatchCallback);
         }
         return current;
+    }
+
+    private static void Dispatch(Action callback, Action<Action>? dispatchCallback)
+    {
+        if (dispatchCallback is null) callback();
+        else dispatchCallback(callback);
     }
 }

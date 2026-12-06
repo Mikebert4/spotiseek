@@ -17,6 +17,7 @@ public sealed class DataPathTests
         Assert.AreEqual("track-matches.json", Path.GetFileName(paths.TrackMatches));
         Assert.AreEqual("search-policy.json", Path.GetFileName(paths.SearchPolicy));
         Assert.AreEqual("settings.xml", Path.GetFileName(paths.EncryptedCredentials));
+        Assert.AreEqual("native-preferences.json", Path.GetFileName(paths.NativePreferences));
     }
 
     [TestMethod]

@@ -93,6 +93,14 @@
                             PlaceholderText="Connect to load playlists"
                             Visibility="Collapsed"
                             SelectionChanged="OnPlaylistSelectionChanged" />
+                        <TextBlock Text="Download settings" FontWeight="SemiBold" />
+                        <TextBlock x:Name="DownloadParentFolderText" TextWrapping="Wrap" AutomationProperties.AutomationId="DownloadParentFolder" />
+                        <Button x:Name="ChooseDownloadFolderButton" AutomationProperties.AutomationId="ChooseDownloadFolder" Content="Choose download folder" IsEnabled="False" HorizontalAlignment="Left" Click="OnChooseDownloadFolderClick" />
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <ComboBox x:Name="ParallelDownloadsPicker" AutomationProperties.AutomationId="ParallelDownloadsPicker" Header="Songs in parallel" IsEnabled="False" SelectionChanged="OnDownloadOptionsChanged" />
+                            <ComboBox x:Name="FileTypePicker" AutomationProperties.AutomationId="FileTypePicker" Header="Audio format" IsEnabled="False" SelectionChanged="OnDownloadOptionsChanged" />
+                            <ComboBox x:Name="ExistingActionPicker" AutomationProperties.AutomationId="ExistingActionPicker" Header="If SpotifySeek already knows the file" IsEnabled="False" SelectionChanged="OnDownloadOptionsChanged" />
+                        </StackPanel>
                         <TextBlock
                             x:Name="PlaylistLoadStatus"
                             AutomationProperties.AutomationId="PlaylistLoadStatus"
@@ -115,6 +123,8 @@
                                             <TextBlock Text="{Binding Status}" FontWeight="SemiBold" />
                                             <ProgressBar Width="160" Height="8" Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}" />
                                             <TextBlock Text="{Binding Message}" TextTrimming="CharacterEllipsis" />
+                                            <Button Content="{Binding SkipButtonText}" Tag="{Binding}" Click="OnSkipTrackClick" />
+                                            <Button Content="Wrong version" AutomationProperties.AutomationId="WrongVersionButton" Tag="{Binding}" IsEnabled="{Binding HasFileRevision}" Click="OnWrongVersionClick" />
                                         </StackPanel>
                                     </StackPanel>
                                 </DataTemplate>
@@ -125,6 +135,77 @@
                             <Button x:Name="StartDownloadButton" Content="Start download" IsEnabled="False" Visibility="Collapsed" Click="OnStartDownloadClick" />
                             <Button x:Name="CancelDownloadButton" Content="Cancel download" Visibility="Collapsed" Click="OnCancelDownloadClick" />
                         </StackPanel>
+                        <TextBlock x:Name="SkippedSongsHeader" Text="Skipped songs" FontWeight="SemiBold" Visibility="Collapsed" />
+                        <ListView x:Name="SkippedSongsList" ItemsSource="{x:Bind SkippedSongs, Mode=OneWay}" MaxHeight="220" Visibility="Collapsed">
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" Spacing="10" Padding="6,3">
+                                        <TextBlock Text="{Binding Artist}" FontWeight="SemiBold" />
+                                        <TextBlock Text="—" />
+                                        <TextBlock Text="{Binding Title}" />
+                                        <Button Content="Unskip" Tag="{Binding}" Click="OnUnskipSavedTrackClick" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </StackPanel>
+                </Border>
+
+                <Border
+                    x:Name="NeedsCheckingCard"
+                    AutomationProperties.AutomationId="NeedsCheckingSection"
+                    Padding="24"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Visibility="Visible">
+                    <StackPanel Spacing="12">
+                        <TextBlock x:Name="NeedsCheckingHeader" AutomationProperties.AutomationId="NeedsCheckingHeader" Text="Needs checking (0)" Style="{StaticResource SubtitleTextBlockStyle}" FontWeight="SemiBold" />
+                        <TextBlock Text="Possible matches stay here while a batch runs. You decide which version to download." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="NeedsCheckingEmptyText" Text="No songs need checking." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <ListView
+                            x:Name="NeedsCheckingList"
+                            AutomationProperties.AutomationId="NeedsCheckingList"
+                            ItemsSource="{x:Bind MatchReviews, Mode=OneWay}"
+                            MaxHeight="320">
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Padding="8,6" Spacing="4">
+                                        <TextBlock Text="{Binding TrackLabel}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding PlaylistName}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Text="{Binding CandidateSummary}" TextWrapping="Wrap" />
+                                        <Button Content="Review match" Tag="{Binding}" HorizontalAlignment="Left" Click="OnReviewMatchClick" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </StackPanel>
+                </Border>
+
+                <Border
+                    Padding="24"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="Recent activity" Style="{StaticResource SubtitleTextBlockStyle}" FontWeight="SemiBold" />
+                        <TextBlock x:Name="ActivityEmptyText" Text="Activity will appear when the download engine is ready." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <ListView
+                            x:Name="ActivityList"
+                            AutomationProperties.AutomationId="ActivityList"
+                            ItemsSource="{x:Bind Activity, Mode=OneWay}"
+                            MaxHeight="280">
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Padding="6,4" Spacing="2">
+                                        <TextBlock Text="{Binding Header}" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding Message}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
                     </StackPanel>
                 </Border>
             </StackPanel>
