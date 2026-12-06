@@ -41,16 +41,20 @@ public sealed partial class MainWindow
                 Arguments = new[] { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer" }
             };
             await _workerSupervisor.StartAsync(spec, cancellationToken);
-            var playlist = new SpotifyPlaylist("fixture", "Fixture playlist", "", false, 2);
-            var tracks = new[]
+            var longBatch = Environment.GetCommandLineArgs().Contains("--fixture-long-batch", StringComparer.Ordinal);
+            var tracks = longBatch
+                ? Enumerable.Range(1, 256).Select(index =>
+                    new SpotifyPlaylistTrack("spotify:track:fixture" + index, "Fixture " + index, "Song", "", 180000)).ToArray()
+                : new[]
             {
                 new SpotifyPlaylistTrack("spotify:track:complete", "Complete", "Song", "", 180000),
                 new SpotifyPlaylistTrack("spotify:track:hold", "Hold", "Song", "", 180000)
             };
+            var playlist = new SpotifyPlaylist("fixture", "Fixture playlist", "", false, tracks.Length);
             page.SetPlaylistTracksLoaded(playlist, tracks);
             _selectedPlaylist = playlist;
             _selectedTracks = tracks;
-            _downloadTask = StartAndMonitorDownloadAsync(playlist, tracks, new(".mp3", "copy", 1), cancellationToken);
+            _downloadTask = StartAndMonitorDownloadAsync(playlist, tracks, new(".mp3", "copy", longBatch ? 10 : 1), cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception exception)

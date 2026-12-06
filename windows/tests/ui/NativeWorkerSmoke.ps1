@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ExecutablePath,
-    [Parameter(Mandatory)][string]$WorkerRuntime
+    [Parameter(Mandatory)][string]$WorkerRuntime,
+    [switch]$CrashRecovery,
+    [switch]$LongBatch
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +29,7 @@ function Wait-FixtureCondition {
 function Start-FixtureWindow {
     param([string]$State)
     $arguments = @('--smoke-test-supervised-worker', ('"--fixture-worker={0}"' -f $runtime), ('"--data-directory={0}"' -f $State))
+    if ($LongBatch) { $arguments += '--fixture-long-batch' }
     Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path -Parent $exe) -PassThru
 }
 
@@ -39,6 +42,28 @@ try {
     $pidPath = Join-Path $data 'fixture-worker.pid'
     Wait-FixtureCondition { Test-Path -LiteralPath $pidPath } 'The native window did not launch the synthetic worker.'
     $worker = Get-Process -Id ([int](Get-Content -LiteralPath $pidPath))
+    if ($LongBatch) {
+        Wait-FixtureCondition {
+            $app.Refresh()
+            if ($app.HasExited) { throw 'The window exited during the synthetic long batch.' }
+            if ($app.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $statusId = [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'PlaylistLoadStatus')
+            $status = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $statusId)
+            return $null -ne $status -and $status.Current.Name -eq 'Batch completed: 256 of 256 songs processed.'
+        } 'The native window did not report completion of the 256-track fixture.'
+        $songs = @(Get-ChildItem -LiteralPath $data -Recurse -File -Filter '*.mp3')
+        if ($songs.Count -ne 256) { throw "Expected 256 completed fixture songs, found $($songs.Count)." }
+        if (@(Get-ChildItem -LiteralPath $data -Recurse -Force -File -Filter '*.partial').Count -ne 0) {
+            throw 'The completed batch left partial files behind.'
+        }
+        if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or -not $worker.WaitForExit(3000)) {
+            throw 'The completed batch window did not close its worker.'
+        }
+        Write-Output 'PASS: a 256-song batch completed through the native window; every output was present and closing stopped the worker.'
+        return
+    }
     Wait-FixtureCondition {
         @(Get-ChildItem -LiteralPath $data -Recurse -File -Filter 'Complete - Song.mp3').Count -eq 1 -and
         @(Get-ChildItem -LiteralPath $data -Recurse -Force -File -Filter '*.partial').Count -eq 1
@@ -46,6 +71,46 @@ try {
     $completed = @(Get-ChildItem -LiteralPath $data -Recurse -File -Filter 'Complete - Song.mp3')
     if ($completed.Count -ne 1) { throw 'The first synthetic song did not complete.' }
     $keptHash = (Get-FileHash -LiteralPath $completed[0].FullName).Hash
+
+    if ($CrashRecovery) {
+        $firstWorkerId = $worker.Id
+        $abandoned = @(Get-ChildItem -LiteralPath $data -Recurse -Force -File -Filter '*.partial')[0]
+        $app.Kill()
+        if (-not $app.WaitForExit(5000) -or -not $worker.WaitForExit(5000)) {
+            throw 'The abrupt app exit left its worker running.'
+        }
+        $app.Dispose()
+        $app = $null
+        $worker.Dispose()
+        $worker = $null
+
+        $app = Start-FixtureWindow (Join-Path $data '.')
+        Wait-FixtureCondition {
+            $fixturePid = Get-Content -LiteralPath $pidPath
+            $fixturePid -match '^[1-9][0-9]*$' -and [int]$fixturePid -ne $firstWorkerId
+        } 'Restart could not acquire the data folder after an abrupt exit.'
+        $worker = Get-Process -Id ([int](Get-Content -LiteralPath $pidPath))
+        Wait-FixtureCondition {
+            @(Get-ChildItem -LiteralPath $data -Recurse -Force -File -Filter '*.partial' |
+                Where-Object { $_.FullName -ne $abandoned.FullName }).Count -eq 1
+        } 'The restarted worker did not begin a new transfer.'
+        $app.Refresh()
+        if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or -not $worker.WaitForExit(3000)) {
+            throw 'The restarted window did not close its worker.'
+        }
+        if ((Get-Content -LiteralPath (Join-Path $data 'fixture-shutdown.txt')) -ne 'cancelled') {
+            throw 'The restarted worker did not complete graceful cancellation.'
+        }
+        if ((Get-FileHash -LiteralPath $completed[0].FullName).Hash -ne $keptHash) {
+            throw 'Crash recovery changed the completed fixture file.'
+        }
+        $remaining = @(Get-ChildItem -LiteralPath $data -Recurse -Force -File -Filter '*.partial')
+        if ($remaining.Count -ne 0) {
+            throw 'A registered partial remained after restart and normal close.'
+        }
+        Write-Output 'PASS: abrupt exit killed the worker, restart reused the same state folder and cleaned the registered partial, and the complete song was preserved.'
+        return
+    }
 
     $secondApp = Start-FixtureWindow (Join-Path $data '.')
     Wait-FixtureCondition {

@@ -69,7 +69,7 @@ function clientUrl(value) {
 }
 
 class Server {
-  constructor({ status = new ServerStatus(), soulseekClient, downloadHistory, skippedSongs, downloadSettings, matchMemory, folderChooser = chooseFolder, downloadDirectoryFor } = {}) {
+  constructor({ status = new ServerStatus(), soulseekClient, downloadHistory, skippedSongs, downloadSettings, matchMemory, folderChooser = chooseFolder, downloadDirectoryFor, transferJournal } = {}) {
     this.status = status;
     this.jobControls = new Map();
     this.downloadSettings = downloadSettings || new DownloadSettings();
@@ -96,7 +96,7 @@ class Server {
       );
     }
 
-    this.slsk = soulseekClient || new SoulseekWorkerClient(SLSK_USER, SLSK_PW);
+    this.slsk = soulseekClient || new SoulseekWorkerClient(SLSK_USER, SLSK_PW, { transferJournal });
     if (this.slsk.on) this.slsk.on("log", entry => {
       const method = entry.level === "error" ? "error" : entry.level === "warn" ? "warn" : "log";
       console[method](entry.message);

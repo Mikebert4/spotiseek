@@ -50,7 +50,11 @@ AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL=https://github.com/Mikebert4/spotiseek
+#ifdef InstallerSmokeTest
+DefaultDirName={localappdata}\Programs\SpotifySeekInstallerSmoke
+#else
 DefaultDirName={localappdata}\Programs\SpotifySeek
+#endif
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -89,10 +93,17 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "
 Type: filesandordirs; Name: "{app}\runtime\node"
 
 [Code]
+const
+  MoveFileReplaceExisting = 1;
+  MoveFileWriteThrough = 8;
+
 var
   PrerequisiteDownloadPage: TDownloadWizardPage;
   NodeExtractDirectory: String;
   InstallNodeRuntime: Boolean;
+
+function ReplaceInstalledFile(Source, Destination: String; Flags: DWORD): BOOL;
+  external 'MoveFileExW@kernel32.dll stdcall setuponly';
 
 procedure InitializeWizard;
 begin
@@ -101,12 +112,16 @@ begin
 end;
 
 function NeedsNodeRuntime: Boolean;
+var
+  InstalledVersion: AnsiString;
 begin
-#ifdef InstallerSmokeTest
+#if defined(InstallerSmokeTest) && !defined(InstallerSmokeWithNode)
   Result := False;
 #else
-  Result := not (FileExists(ExpandConstant('{app}\runtime\node\node-v{#NodeRuntimeVersion}.ready')) and
-    FileExists(ExpandConstant('{app}\runtime\node\node.exe')));
+  Result := True;
+  if FileExists(ExpandConstant('{app}\runtime\node\node.exe')) and
+      LoadStringFromFile(ExpandConstant('{app}\runtime\node\node-version.ready'), InstalledVersion) then
+    Result := InstalledVersion <> '{#NodeRuntimeVersion}';
 #endif
 end;
 
@@ -278,7 +293,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  NodeEntryPoint, NodeDirectory, NodeExecutable, NodeMarker: String;
+  NodeEntryPoint, NodeDirectory, NodeExecutable, NodeMarker, StagedNode, StagedMarker: String;
 begin
   if (CurStep <> ssPostInstall) or not InstallNodeRuntime then
     Exit;
@@ -286,9 +301,15 @@ begin
   NodeEntryPoint := NodeExtractDirectory + '\node-v{#NodeRuntimeVersion}-win-x64\node.exe';
   NodeDirectory := ExpandConstant('{app}\runtime\node');
   NodeExecutable := NodeDirectory + '\node.exe';
-  NodeMarker := NodeDirectory + '\node-v{#NodeRuntimeVersion}.ready';
-  if not ForceDirectories(NodeDirectory) or not CopyFile(NodeEntryPoint, NodeExecutable, True) then
+  NodeMarker := NodeDirectory + '\node-version.ready';
+  StagedNode := NodeDirectory + '\node.exe.incoming';
+  StagedMarker := NodeDirectory + '\node-version.incoming';
+  if not ForceDirectories(NodeDirectory) or not CopyFile(NodeEntryPoint, StagedNode, False) then
     RaiseException('SpotifySeek could not install its private Node.js runtime.');
-  if not SaveStringToFile(NodeMarker, '{#NodeRuntimeVersion}', False) then
-    RaiseException('SpotifySeek could not verify its private Node.js runtime version.');
+  if not SaveStringToFile(StagedMarker, '{#NodeRuntimeVersion}', False) then
+    RaiseException('SpotifySeek could not stage its private Node.js runtime version.');
+  if not ReplaceInstalledFile(StagedNode, NodeExecutable, MoveFileReplaceExisting or MoveFileWriteThrough) then
+    RaiseException('SpotifySeek could not replace its private Node.js runtime. Close SpotifySeek before retrying setup.');
+  if not ReplaceInstalledFile(StagedMarker, NodeMarker, MoveFileReplaceExisting or MoveFileWriteThrough) then
+    RaiseException('SpotifySeek could not record its installed Node.js runtime version.');
 end;

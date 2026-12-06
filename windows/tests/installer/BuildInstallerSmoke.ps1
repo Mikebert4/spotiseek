@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([switch]$WithNodeRuntime)
 
 $ErrorActionPreference = 'Stop'
 $windowsRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -30,6 +30,7 @@ $compilerArgs = @(
     "/DDotNetDesktopRuntimeVersion=$dotNetDesktopVersion",
     "/DDotNetDesktopRuntimeSHA256=$((Get-FileHash -LiteralPath $dotNetDesktopRuntime -Algorithm SHA256).Hash)"
 )
+if ($WithNodeRuntime) { $compilerArgs += '/DInstallerSmokeWithNode' }
 & $compiler @compilerArgs
 if ($LASTEXITCODE -ne 0) { throw "Smoke installer compilation failed with exit code $LASTEXITCODE." }
 

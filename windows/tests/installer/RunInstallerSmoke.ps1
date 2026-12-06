@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SetupPath,
-    [string]$ProductName = 'SpotifySeek Installer Smoke'
+    [string]$ProductName = 'SpotifySeek Installer Smoke',
+    [switch]$ExpectPrivateNode
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,14 +47,14 @@ function Assert-InSmokeRoot {
 function Invoke-Setup {
     param([string[]]$AdditionalArguments, [string]$LogName)
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDirectory", "/LOG=$(Join-Path $runRoot $LogName)") + $AdditionalArguments
-    $process = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
+    $process = Start-Process -FilePath $setup -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode -ne 0) { throw "SpotifySeek setup returned exit code $($process.ExitCode). See $LogName." }
 }
 
 function Invoke-Uninstall {
     $uninstaller = Join-Path $installDirectory 'unins000.exe'
     if (-not (Test-Path -LiteralPath $uninstaller)) { return $false }
-    $process = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+    $process = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -WindowStyle Hidden -Wait -PassThru
     return ($process.ExitCode -eq 0)
 }
 
@@ -86,15 +87,40 @@ try {
         throw "The uninstall registry entry points at an unexpected install directory: '$registeredInstallDirectory'."
     }
     if ($entries[0].Properties.UninstallString -notmatch [Regex]::Escape((Join-Path $installDirectory 'unins000.exe'))) { throw 'The Add/Remove Programs command does not point at the installed uninstaller.' }
+    if ($ExpectPrivateNode) {
+        $node = Join-Path $installDirectory 'runtime\node\node.exe'
+        $readyMarker = Join-Path $installDirectory 'runtime\node\node-version.ready'
+        if (-not (Test-Path -LiteralPath $node -PathType Leaf) -or -not (Test-Path -LiteralPath $readyMarker -PathType Leaf)) {
+            throw 'The first install did not install the private Node runtime and its version marker.'
+        }
+        $runtime = & $node -p 'process.version + " " + process.arch'
+        if ($LASTEXITCODE -ne 0 -or $runtime -ne 'v24.23.0 x64') { throw "Unexpected installed Node runtime: $runtime" }
+        [IO.File]::SetLastWriteTimeUtc($node, [DateTime]::UtcNow.AddDays(-5))
+        $nodeWriteTime = (Get-Item -LiteralPath $node).LastWriteTimeUtc
+    }
 
     Invoke-Setup -AdditionalArguments @('/TASKS=desktopicon') -LogName 'upgrade-with-desktop-shortcut.log'
     if (-not (Test-Path -LiteralPath $desktopLink)) { throw 'The optional desktop shortcut task did not create the desktop icon.' }
     $entries = @(Get-SpotifySeekEntries)
     if ($entries.Count -ne 1) { throw "An in-place upgrade created duplicate Add/Remove Programs entries ($($entries.Count))." }
+    if ($ExpectPrivateNode -and (Get-Item -LiteralPath $node).LastWriteTimeUtc -ne $nodeWriteTime) {
+        throw 'The in-place upgrade did not reuse the installed Node runtime.'
+    }
+    if ($ExpectPrivateNode) {
+        [IO.File]::WriteAllText($readyMarker, '24.0.0')
+        Invoke-Setup -AdditionalArguments @('/TASKS=desktopicon') -LogName 'upgrade-refresh-private-node.log'
+        if ((Get-Content -LiteralPath $readyMarker -Raw) -ne '24.23.0' -or
+            (Get-Item -LiteralPath $node).LastWriteTimeUtc -eq $nodeWriteTime) {
+            throw 'Setup did not replace the installed executable and refresh the older runtime marker.'
+        }
+        $runtime = & $node -p 'process.version + " " + process.arch'
+        if ($LASTEXITCODE -ne 0 -or $runtime -ne 'v24.23.0 x64') { throw "Unexpected replacement Node runtime: $runtime" }
+    }
 
     if (-not (Invoke-Uninstall)) { throw 'The SpotifySeek uninstaller failed.' }
     $uninstallSucceeded = $true
     if (Test-Path -LiteralPath (Join-Path $installDirectory 'SpotifySeek.Native.exe')) { throw 'The app executable remains after uninstall.' }
+    if ($ExpectPrivateNode -and (Test-Path -LiteralPath $node)) { throw 'The private Node runtime remains after uninstall.' }
     if (Test-Path -LiteralPath $startMenuLink) { throw 'The Start Menu shortcut remains after uninstall.' }
     if (Test-Path -LiteralPath $desktopLink) { throw 'The desktop shortcut remains after uninstall.' }
     if (@(Get-SpotifySeekEntries).Count -ne 0) { throw 'The Add/Remove Programs entry remains after uninstall.' }
@@ -102,6 +128,7 @@ try {
     if ((Get-FileHash -LiteralPath $musicFixturePath -Algorithm SHA256).Hash -ne $musicFixtureHash) { throw 'The synthetic music fixture changed during install or uninstall.' }
 
     Write-Output 'PASS: per-user install, Start Menu, optional desktop shortcut, in-place upgrade, Add/Remove Programs cleanup and preserved state/music fixtures.'
+    if ($ExpectPrivateNode) { Write-Output 'PASS: setup downloaded the pinned x64 Node runtime, reused a current runtime, replaced one marked older, and removed it on uninstall.' }
 }
 finally {
     if ($installAttempted -and -not $uninstallSucceeded) {

@@ -79,6 +79,13 @@ class SoulseekWorkerClient extends EventEmitter {
         if (request && request.directory && typeof message.path === "string" &&
             path.resolve(path.dirname(message.path)) === path.resolve(request.directory) &&
             /^\..+\.[0-9a-f-]{36}\.partial$/i.test(path.basename(message.path))) {
+          this.forgetTemporary(request.temporary);
+          try { this.options.transferJournal?.record(message.path); }
+          catch (_) {
+            this.emit("log", { level: "error", message: "The transfer could not be registered for crash recovery." });
+            // The worker cannot create the partial without an acknowledgement.
+            return;
+          }
           request.temporary = message.path;
           worker.postMessage({ type: "temporary-ack", id: message.id });
         }
@@ -99,6 +106,7 @@ class SoulseekWorkerClient extends EventEmitter {
         if (request) {
           this.pending.delete(message.id);
           clearTimeout(request.timer);
+          this.forgetTemporary(request.temporary);
           if (message.error) { const error = new Error(message.error); error.code = message.errorCode; request.reject(error); }
           else request.resolve(message.result);
         }
@@ -123,7 +131,7 @@ class SoulseekWorkerClient extends EventEmitter {
     this.notify(restartAllowed ? "restarting" : "failed", restartAllowed ? message : `${message} Repeated failures stopped automatic recovery; restart SpotifySeek after checking the log.`);
     if (restartAllowed) { this.restarts++; this.restartTimes.push(Date.now()); }
     worker.terminate().catch(() => {}).finally(async () => {
-      for (const filename of temporary) { try { await fs.promises.unlink(filename); } catch (_) {} }
+      for (const filename of temporary) await this.removeTemporary(filename);
       for (const [id, item] of this.cancelling) if (item.worker === worker) await this.finishCancellation(id);
       if (restartAllowed && !this.closed) this.restartTimer = setTimeout(() => this.start(), Math.max(this.options.restartDelayMs, (this.networkPause && this.networkPause.until || 0) - Date.now()));
     });
@@ -265,11 +273,25 @@ class SoulseekWorkerClient extends EventEmitter {
     const item = this.cancelling.get(id);
     if (!item) return;
     this.cancelling.delete(id); clearTimeout(item.timer);
-    if (item.request.temporary) {
-      try { await fs.promises.unlink(item.request.temporary); }
-      catch (error) { if (error.code !== "ENOENT") this.emit("log", { level: "warn", message: "A stopped transfer's temporary file could not be removed." }); }
-    }
+    if (item.request.temporary) await this.removeTemporary(item.request.temporary);
     item.resolve();
+  }
+
+  forgetTemporary(filename) {
+    if (!filename || !this.options.transferJournal) return;
+    try { this.options.transferJournal.forgetIfMissing(filename); }
+    catch (_) { this.emit("log", { level: "warn", message: "A completed temporary-file record could not be updated." }); }
+  }
+
+  async removeTemporary(filename) {
+    try { await fs.promises.unlink(filename); }
+    catch (error) {
+      if (error.code !== "ENOENT") {
+        this.emit("log", { level: "warn", message: "A stopped transfer's temporary file could not be removed." });
+        return;
+      }
+    }
+    this.forgetTemporary(filename);
   }
 
   async recycleForCancellation(worker) {
@@ -283,7 +305,7 @@ class SoulseekWorkerClient extends EventEmitter {
     }
     this.pending.clear();
     await worker.terminate().catch(() => {});
-    for (const filename of temporary) { try { await fs.promises.unlink(filename); } catch (_) {} }
+    for (const filename of temporary) await this.removeTemporary(filename);
     for (const [id, item] of this.cancelling) if (item.worker === worker) await this.finishCancellation(id);
     if (!this.closed) this.restartTimer = setTimeout(() => this.start(), this.options.restartDelayMs);
   }
@@ -311,7 +333,7 @@ class SoulseekWorkerClient extends EventEmitter {
     this.worker = null;
     this.notify("stopped");
     if (worker) await worker.terminate();
-    for (const filename of temporary) { try { await fs.promises.unlink(filename); } catch (_) {} }
+    for (const filename of temporary) await this.removeTemporary(filename);
     for (const id of this.cancelling.keys()) await this.finishCancellation(id);
   }
 }

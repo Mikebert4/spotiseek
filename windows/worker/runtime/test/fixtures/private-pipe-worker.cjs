@@ -4,7 +4,8 @@ const path = require('node:path');
 const Server = require('../../server');
 const { DownloadSettings } = require('../../download-settings');
 const { readWorkerPipeSession } = require('../../worker-pipe');
-const { resolveStateRoot } = require('../../state-paths');
+const { resolveStateRoot, stateFile } = require('../../state-paths');
+const { TransferJournal } = require('../../transfer-journal');
 const { attachShutdownControl } = require('../../supervised-control');
 const { SoulseekWorkerClient } = require('../../soulseek-worker-client');
 
@@ -13,10 +14,12 @@ const fixtureRoot = resolveStateRoot();
 const settings = new DownloadSettings();
 settings.update({ parentFolder: fixtureRoot, parallelDownloads: 7 });
 const holdTransfer = process.argv.includes('--hold-transfer');
+const transferJournal = new TransferJournal(stateFile('active-transfers.json'));
+transferJournal.recover();
 const server = new Server({
   downloadSettings: settings,
   soulseekClient: holdTransfer
-    ? new SoulseekWorkerClient('fixture', 'fixture', { workerFile: path.join(__dirname, 'fake-song-worker.cjs') })
+    ? new SoulseekWorkerClient('fixture', 'fixture', { workerFile: path.join(__dirname, 'fake-song-worker.cjs'), transferJournal })
     : { close: async () => {} }
 });
 if (holdTransfer) fs.writeFileSync(path.join(fixtureRoot, 'fixture-worker.pid'), String(process.pid));
