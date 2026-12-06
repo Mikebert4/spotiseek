@@ -13,12 +13,12 @@ const { SoulseekWorkerClient } = require('../soulseek-worker-client');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(condition) { const end = Date.now() + 8000; while (!condition()) { if (Date.now() > end) throw new Error('Condition timed out'); await delay(5); } }
 const track = (artist, uri = artist) => ({ uri, artist, title: 'Song' });
-async function fixture() {
+async function fixture({ initialMs = 80 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spotifyseek-parallel-api-'));
   const status = new ServerStatus();
   const settings = new DownloadSettings(path.join(root, 'settings.json')); settings.set(root);
   const client = new SoulseekWorkerClient('dummy', 'dummy', { workerFile: path.join(__dirname, 'fixtures/parallel-song-worker.cjs'), restartDelayMs: 20,
-    workerData: { timing: { initialMs: 80, maxMs: 800, idleMs: 30, graceMs: 100 } } });
+    workerData: { timing: { initialMs, maxMs: 800, idleMs: 30, graceMs: 100 } } });
   const app = new Server({ status, soulseekClient: client, downloadSettings: settings, skippedSongs: new SkippedSongs(path.join(root, 'skips.json')),
     downloadHistory: new DownloadHistory(path.join(root, 'history.json')), downloadDirectoryFor: id => path.join(root, id) });
   const listener = app.serveExpress(0); await once(listener, 'listening');
@@ -46,6 +46,31 @@ test('API runs ten songs concurrently by default, attributes out-of-order outcom
     const saved = await f.call('/settings', 'PUT', { parallelDownloads: 3 }); assert.equal(saved.data.parallelDownloads, 3);
     assert.equal(new DownloadSettings(f.settings.filename).data.parallelDownloads, 3);
     assert.equal((await f.call('/settings', 'PUT', { parallelDownloads: 100 })).status, 400);
+  } finally { await f.close(); }
+});
+
+test('the API adjusts admission to the shared search backlog and respects a smaller user limit', async () => {
+  const f = await fixture({ initialMs: 400 });
+  const readStatus = f.client.getStatus.bind(f.client);
+  let queued = 12;
+  f.client.getStatus = () => ({ ...readStatus(), searches: { queued } });
+  try {
+    const job = await f.start(Array.from({ length: 44 }, (_, i) => track(`pressure${i}-260`)), 20);
+    await until(() => f.client.pending.size === 8);
+    assert.equal(job.parallelDownloads, 8);
+    queued = 6;
+    await until(() => job.parallelDownloads === 10 && f.client.pending.size === 10);
+    queued = 5;
+    await until(() => job.parallelDownloads === 20 && f.client.pending.size === 20);
+    await until(() => job.state === 'completed');
+    assert.equal(job.downloaded, 44);
+    assert.equal(job.failed, 0);
+
+    queued = 12;
+    const smaller = await f.start([track('small-first-100'), track('small-second-100')], 1);
+    assert.equal(smaller.parallelDownloads, 1);
+    await until(() => smaller.state === 'completed');
+    assert.equal(smaller.downloaded, 2);
   } finally { await f.close(); }
 });
 

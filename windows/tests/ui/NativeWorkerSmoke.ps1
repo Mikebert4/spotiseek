@@ -17,13 +17,13 @@ $app = $null
 $secondApp = $null
 $worker = $null
 
-if ($NativeMatchDecisions -and ($LongBatch -or $CrashRecovery)) {
-    throw '-NativeMatchDecisions runs a separate fixture from -LongBatch and -CrashRecovery.'
+if ($CrashRecovery -and ($NativeMatchDecisions -or $LongBatch)) {
+    throw '-CrashRecovery runs a separate fixture.'
 }
 
 function Wait-FixtureCondition {
-    param([scriptblock]$Check, [string]$Failure)
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(20)
+    param([scriptblock]$Check, [string]$Failure, [int]$Seconds = 20)
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($Seconds)
     do {
         if (& $Check) { return }
         Start-Sleep -Milliseconds 100
@@ -35,8 +35,21 @@ function Start-FixtureWindow {
     param([string]$State)
     $arguments = @('--smoke-test-supervised-worker', ('"--fixture-worker={0}"' -f $runtime), ('"--data-directory={0}"' -f $State))
     if ($LongBatch) { $arguments += '--fixture-long-batch' }
-    if ($NativeMatchDecisions) { $arguments += '--native-match-decisions' }
+    if (-not $NativeMatchDecisions) { $arguments += '--legacy-match-decisions' }
     Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path -Parent $exe) -PassThru
+}
+
+function Wait-LongBatchComplete {
+    Wait-FixtureCondition {
+        $app.Refresh()
+        if ($app.HasExited) { throw 'The window exited during the synthetic long batch.' }
+        if ($app.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+        $statusId = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'PlaylistLoadStatus')
+        $status = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $statusId)
+        return $null -ne $status -and $status.Current.Name -eq 'Batch completed: 256 of 256 songs processed.'
+    } 'The native window did not report completion of the 256-track fixture.' -Seconds 60
 }
 
 try {
@@ -48,7 +61,7 @@ try {
     $pidPath = Join-Path $data 'fixture-worker.pid'
     Wait-FixtureCondition { Test-Path -LiteralPath $pidPath } 'The native window did not launch the synthetic worker.'
     $worker = Get-Process -Id ([int](Get-Content -LiteralPath $pidPath))
-    if ($NativeMatchDecisions) {
+    if ($NativeMatchDecisions -and -not $LongBatch) {
         Wait-FixtureCondition {
             $app.Refresh()
             if ($app.HasExited) { throw 'The native decision window exited during the batch.' }
@@ -78,16 +91,7 @@ try {
         return
     }
     if ($LongBatch) {
-        Wait-FixtureCondition {
-            $app.Refresh()
-            if ($app.HasExited) { throw 'The window exited during the synthetic long batch.' }
-            if ($app.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
-            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
-            $statusId = [System.Windows.Automation.PropertyCondition]::new(
-                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'PlaylistLoadStatus')
-            $status = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $statusId)
-            return $null -ne $status -and $status.Current.Name -eq 'Batch completed: 256 of 256 songs processed.'
-        } 'The native window did not report completion of the 256-track fixture.'
+        Wait-LongBatchComplete
         $songs = @(Get-ChildItem -LiteralPath $data -Recurse -File -Filter '*.mp3')
         if ($songs.Count -ne 256) { throw "Expected 256 completed fixture songs, found $($songs.Count)." }
         if (@(Get-ChildItem -LiteralPath $data -Recurse -Force -File -Filter '*.partial').Count -ne 0) {
@@ -95,6 +99,65 @@ try {
         }
         if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or -not $worker.WaitForExit(3000)) {
             throw 'The completed batch window did not close its worker.'
+        }
+        if ($NativeMatchDecisions) {
+            $queryLog = Join-Path $data 'queries.jsonl'
+            $transferLog = Join-Path $data 'transfers.jsonl'
+            $queries = @(Get-Content -LiteralPath $queryLog)
+            $transfers = @(Get-Content -LiteralPath $transferLog)
+            if ($queries.Count -ne 256 -or $transfers.Count -ne 256) {
+                throw "Expected one exact query and transfer per track, found $($queries.Count) queries and $($transfers.Count) transfers."
+            }
+            $counts = @(Get-Content -LiteralPath (Join-Path $data 'transfer-concurrency.jsonl') | ForEach-Object { [int]$_ })
+            $peak = ($counts | Measure-Object -Maximum).Maximum
+            $decisionPeak = [int](Get-Content -LiteralPath (Join-Path $data 'decision-peak.txt'))
+            if ($decisionPeak -ne 20 -or $counts.Count -ne 512 -or $counts[-1] -ne 0 -or $peak -lt 12 -or $peak -gt 20) {
+                throw "The fixture did not exercise sustained concurrency within 20 slots. Peaks were $decisionPeak decisions and $peak transfers."
+            }
+            $history = Get-Content -LiteralPath (Join-Path $data 'download-history.json') -Raw | ConvertFrom-Json
+            $songFolder = Join-Path $data 'Fixture playlist [fixture]'
+            if ($history.version -ne 1 -or @($history.tracks.PSObject.Properties).Count -ne 256) {
+                throw 'The batch did not record all tracks in the existing history format.'
+            }
+            for ($i = 1; $i -le 256; $i++) {
+                $expectedName = "Fixture $i - Song.mp3"
+                $filename = Join-Path $songFolder $expectedName
+                $content = [IO.File]::ReadAllBytes($filename)
+                $entries = @($history.tracks."spotify:track:fixture$i|.mp3")
+                if ($content.Length -ne 48 -or @($content | Where-Object { $_ -ne ($i % 256) }).Count -or
+                    $entries.Count -ne 1 -or $entries[0].path -ne $filename -or
+                    $entries[0].source.file -ne "Library\$expectedName") {
+                    throw "The exact match and persisted file disagreed for fixture track $i."
+                }
+            }
+            $queryHash = (Get-FileHash -LiteralPath $queryLog).Hash
+            $transferHash = (Get-FileHash -LiteralPath $transferLog).Hash
+            $fileTimes = @{}
+            foreach ($song in $songs) { $fileTimes[$song.FullName] = $song.LastWriteTimeUtc }
+            $initialWorker = $worker.Id
+            $app.Dispose()
+            $worker.Dispose()
+            $worker = $null
+            $app = Start-FixtureWindow $data
+            Wait-FixtureCondition {
+                $fixturePid = Get-Content -LiteralPath $pidPath
+                $fixturePid -match '^[1-9][0-9]*$' -and [int]$fixturePid -ne $initialWorker
+            } 'The second synthetic run could not start a fresh worker.'
+            $worker = Get-Process -Id ([int](Get-Content -LiteralPath $pidPath))
+            Wait-LongBatchComplete
+            if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or -not $worker.WaitForExit(3000)) {
+                throw 'The second batch window did not close its worker.'
+            }
+            if ((Get-FileHash -LiteralPath $queryLog).Hash -ne $queryHash -or
+                (Get-FileHash -LiteralPath $transferLog).Hash -ne $transferHash) {
+                throw 'A second run searched for or transferred an existing song.'
+            }
+            $reusedSongs = @(Get-ChildItem -LiteralPath $data -Recurse -File -Filter '*.mp3')
+            if ($reusedSongs.Count -ne 256 -or @($reusedSongs | Where-Object { $_.LastWriteTimeUtc -ne $fileTimes[$_.FullName] }).Count) {
+                throw 'The second batch changed one or more completed files.'
+            }
+            Write-Output "PASS: 256 C# decisions completed with up to $peak simultaneous transfers. The restarted batch reused all files without a query or transfer."
+            return
         }
         Write-Output 'PASS: a 256-song batch completed through the native window; every output was present and closing stopped the worker.'
         return

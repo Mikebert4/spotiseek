@@ -53,16 +53,35 @@ test('the batch runner defaults to bounded work: ten start together and a slow s
   releaseSlow(); await result; assert.equal(active, 0);
 });
 
-test('the batch runner can reduce pressure while work is in flight and refill from the smaller limit', async () => {
-  let limit = 2, active = 0, peak = 0;
+test('a lower admission limit drains excess work without cancelling it and capacity returns when the limit rises', async () => {
+  let limit = 20;
+  const slots = Array.from({ length: 40 }, () => Promise.withResolvers());
   const started = [];
-  const runner = new BatchRunner([0, 1, 2, 3, 4], 10, { getLimit: () => limit });
-  await runner.run(async index => {
-    started.push(index); active++; peak = Math.max(peak, active);
-    if (index === 0) { await delay(5); limit = 4; }
-    await delay(5); active--;
-  });
-  assert.ok(peak <= 4); assert.deepEqual(started, [0, 1, 2, 3, 4]);
+  const runner = new BatchRunner(slots, 20, { getLimit: () => limit });
+  const batch = runner.run((slot, index) => { started.push(index); return slot.promise; });
+  try {
+    assert.equal(started.length, 20);
+    limit = 8;
+    for (const slot of slots.slice(0, 12)) slot.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(runner.active.size, 8);
+    assert.equal(started.length, 20, 'an existing slot must not admit another song at the reduced limit');
+
+    slots[12].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(runner.active.size, 8);
+    assert.equal(started.length, 21);
+
+    limit = 20;
+    slots[13].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(runner.active.size, 20);
+    assert.deepEqual(started, Array.from({ length: 34 }, (_, index) => index));
+  } finally {
+    for (const slot of slots) slot.resolve();
+    await batch;
+  }
+  assert.equal(started.length, 40);
 });
 
 test('final grace waits for queued and normal work, fires once, and cancellation leaves queued songs untouched', async () => {

@@ -22,12 +22,12 @@ public sealed partial class App : Application
         WorkerSupervisor = new WorkerSupervisor(new ManagedWorkerProcessFactory(), new HttpWorkerReadinessProbe(clientProvider: () => WorkerHttpClient));
         CredentialReader = new PowerShellCredentialReader();
         BackendStartupCoordinator = new BackendStartupCoordinator(WorkerSupervisor, CredentialReader);
+        var arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
         DataPaths = SpotifySeekDataPaths.FromArguments(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            Environment.GetCommandLineArgs().Skip(1).ToArray());
-        SmokeTestWithoutBackend = Environment.GetCommandLineArgs().Skip(1)
-            .Any(argument => argument is "--smoke-test-no-backend" or "--smoke-test-reviews" or "--smoke-test-supervised-worker");
-        UseNativeMatchDecisions = Environment.GetCommandLineArgs().Contains("--native-match-decisions", StringComparer.Ordinal);
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), arguments);
+        SmokeTestWithoutBackend = arguments.Any(argument =>
+            argument is "--smoke-test-no-backend" or "--smoke-test-reviews" or "--smoke-test-supervised-worker");
+        UseNativeMatchDecisions = !arguments.Contains("--legacy-match-decisions", StringComparer.Ordinal);
     }
 
     public SpotifyWorkerPipeSession BeginWorkerPipeSession()

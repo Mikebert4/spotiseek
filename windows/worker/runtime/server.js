@@ -343,11 +343,11 @@ class Server {
         const worker = this.slsk.getStatus ? this.slsk.getStatus() : {};
         const searches = worker.searches || {};
         const queued = Number(searches.queued) || 0;
-        // Search pacing is shared across every song. Start conservatively, then
-        // allow more transfer work only while that shared queue is short.
-        if (queued >= 12) return Math.max(4, Math.min(parallelDownloads, 8));
-        if (queued >= 6) return Math.max(6, Math.min(parallelDownloads, 10));
-        return Math.min(parallelDownloads, 12);
+        // The shared search queue controls network pacing independently of
+        // transfer capacity. Apply backpressure when its backlog grows.
+        if (queued >= 12) return Math.min(parallelDownloads, 8);
+        if (queued >= 6) return Math.min(parallelDownloads, 10);
+        return parallelDownloads;
       };
       job.parallelDownloads = adaptiveLimit();
       if (followup) job.followup = true;

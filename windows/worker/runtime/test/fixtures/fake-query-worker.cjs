@@ -11,21 +11,30 @@ const fixture = (file, duration) => ({ user: 'fixture peer', file, size: 48, dur
 class FakeSlsk {
   constructor(_username, _password, { onNetworkPause }) {
     const pacer = new SearchPacer({ intervalMs: 50 });
+    let active = 0;
+    const logConcurrency = count => {
+      if (workerData.longBatch) fs.appendFileSync(workerData.concurrencyLog, `${count}\n`);
+    };
     this.client = {
       download: ({ file, path: temporary }, complete, stream) => {
         fs.appendFileSync(workerData.transferLog, JSON.stringify({ user: file.user, file: file.file }) + '\n');
-        setImmediate(() => {
+        logConcurrency(++active);
+        setTimeout(() => {
+          logConcurrency(--active);
           if (file.user === 'unavailable fixture peer') return complete(new Error('User not exist'));
-          const content = Buffer.alloc(file.size, 37);
+          const fixtureNumber = workerData.longBatch ? Number(/Fixture (\d+) - Song/.exec(file.file)[1]) : 37;
+          const content = Buffer.alloc(file.size, fixtureNumber % 256);
           fs.writeFileSync(temporary, content, { flag: 'wx' });
           stream.push(content);
           if (workerData.holdAfterTransfer) pacer.pause(Date.now() + 60000, 'Synthetic restriction during window-close test');
           complete(null);
-        });
+        }, workerData.longBatch ? 1500 : 0);
       },
       search: ({ req }, complete) => {
         fs.appendFileSync(workerData.queryLog, JSON.stringify(req) + '\n');
         let results = [];
+        const sequence = workerData.longBatch && /^Fixture (\d+) Song$/.exec(req);
+        if (sequence) results = [fixture(`Library\\Fixture ${sequence[1]} - Song.mp3`, 180)];
         if (req === 'luco superstar') results = [
           { ...fixture('LUCO - Superstar.mp3', 210), user: 'unavailable fixture peer', speed: 600 },
           fixture('Library\\LUCO - Superstar.mp3', 210)

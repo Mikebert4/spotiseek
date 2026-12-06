@@ -14,28 +14,29 @@ class BatchRunner {
   }
   async run(action) {
     const workers = new Set();
-    const consume = async () => {
-      while (!(this.signal && this.signal.aborted) && this.next < this.items.length) {
-        const index = this.next++;
-        this.active.set(index, { extended: false });
-        try { await action(this.items[index], index); }
-        finally { this.active.delete(index); this.checkTail(); }
-      }
+    const consume = async index => {
+      this.active.set(index, { extended: false });
+      try { await action(this.items[index], index); }
+      finally { this.active.delete(index); this.checkTail(); }
     };
     const start = () => {
       const requested = Number(this.getLimit());
       const limit = Math.max(1, Math.min(this.limit, Number.isFinite(requested) ? Math.floor(requested) : this.limit));
       this.onLimitChange(limit);
       while (!(this.signal && this.signal.aborted) && this.next < this.items.length && workers.size < limit) {
-        const worker = consume();
+        const worker = consume(this.next++);
         workers.add(worker);
-        worker.then(() => workers.delete(worker), () => workers.delete(worker));
+        worker.then(() => workers.delete(worker), () => {});
       }
     };
-    start();
-    while (workers.size) {
-      await Promise.race([...workers]);
+    try {
       start();
+      while (workers.size) {
+        await Promise.race(workers);
+        start();
+      }
+    } finally {
+      await Promise.allSettled(workers);
     }
   }
 }

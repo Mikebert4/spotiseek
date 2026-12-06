@@ -37,16 +37,15 @@ public sealed partial class MainWindow
                 ["USERPROFILE"] = _dataPaths.Root,
                 ["HOME"] = _dataPaths.Root
             };
+            var longBatch = Environment.GetCommandLineArgs().Contains("--fixture-long-batch", StringComparer.Ordinal);
+            var workerArguments = new List<string> { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer" };
+            if (longBatch && app.UseNativeMatchDecisions)
+                workerArguments.Add("--long-batch");
             var spec = NodeBackendLaunchSpecFactory.Create(resolved.NodeExecutable, runtime,
-                dummyCredentials, environment, pipe, _dataPaths.Root) with
-            {
-                Arguments = app.UseNativeMatchDecisions
-                    ? new[] { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer", "--native-queries" }
-                    : new[] { "test/fixtures/private-pipe-worker.cjs", "--hold-transfer" }
-            };
+                dummyCredentials, environment, pipe, _dataPaths.Root, app.UseNativeMatchDecisions) with
+                { Arguments = workerArguments };
             await _workerSupervisor.StartAsync(spec, cancellationToken);
             if (app.UseNativeMatchDecisions) await StartNativeDecisionPumpAsync(app.WorkerHttpClient, cancellationToken);
-            var longBatch = Environment.GetCommandLineArgs().Contains("--fixture-long-batch", StringComparer.Ordinal);
             var tracks = longBatch
                 ? Enumerable.Range(1, 256).Select(index =>
                     new SpotifyPlaylistTrack("spotify:track:fixture" + index, "Fixture " + index, "Song", "", 180000)).ToArray()
@@ -64,7 +63,8 @@ public sealed partial class MainWindow
             page.SetPlaylistTracksLoaded(playlist, tracks);
             _selectedPlaylist = playlist;
             _selectedTracks = tracks;
-            _downloadTask = StartAndMonitorDownloadAsync(playlist, tracks, new(".mp3", "copy", longBatch ? 10 : 1), cancellationToken);
+            var parallel = longBatch ? app.UseNativeMatchDecisions ? 20 : 10 : 1;
+            _downloadTask = StartAndMonitorDownloadAsync(playlist, tracks, new(".mp3", "copy", parallel), cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception exception)

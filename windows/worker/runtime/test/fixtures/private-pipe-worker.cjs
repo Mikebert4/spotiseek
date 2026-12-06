@@ -14,7 +14,8 @@ const fixtureRoot = resolveStateRoot();
 const settings = new DownloadSettings();
 settings.update({ parentFolder: fixtureRoot, parallelDownloads: 7 });
 const holdTransfer = process.argv.includes('--hold-transfer');
-const nativeQueries = process.argv.includes('--native-queries');
+const nativeQueries = process.env.SPOTIFYSEEK_SEARCH_DECISIONS === 'native' || process.argv.includes('--native-queries');
+const longBatch = process.argv.includes('--long-batch');
 if (nativeQueries && path.resolve(require('node:os').homedir()) !== fixtureRoot) {
   throw new Error('Native transfer fixtures require an isolated home directory.');
 }
@@ -26,10 +27,12 @@ const server = new Server({
   soulseekClient: holdTransfer || nativeQueries
     ? new SoulseekWorkerClient('fixture', 'fixture', {
       workerFile: path.join(__dirname, nativeQueries ? 'fake-query-worker.cjs' : 'fake-song-worker.cjs'),
-      searchRequestTimeoutMs: nativeQueries ? 2500 : 150000,
+      searchRequestTimeoutMs: nativeQueries && !longBatch ? 2500 : 150000,
       workerData: nativeQueries ? {
         nativeSearchDecisions: true,
-        holdAfterTransfer: holdTransfer,
+        holdAfterTransfer: holdTransfer && !longBatch,
+        longBatch,
+        concurrencyLog: path.join(fixtureRoot, 'transfer-concurrency.jsonl'),
         queryLog: path.join(fixtureRoot, 'queries.jsonl'),
         transferLog: path.join(fixtureRoot, 'transfers.jsonl')
       } : undefined,
@@ -37,6 +40,18 @@ const server = new Server({
     })
     : { close: async () => {} }
 });
+if (nativeQueries && longBatch) {
+  const poll = server.slsk.nativeDecisions.bind(server.slsk);
+  let peak = 0;
+  server.slsk.nativeDecisions = progress => {
+    const inbox = poll(progress);
+    if (inbox.requests.length > peak) {
+      peak = inbox.requests.length;
+      fs.writeFileSync(path.join(fixtureRoot, 'decision-peak.txt'), String(peak));
+    }
+    return inbox;
+  };
+}
 if (holdTransfer) fs.writeFileSync(path.join(fixtureRoot, 'fixture-worker.pid'), String(process.pid));
 server.serveExpress(undefined, readWorkerPipeSession(process.env));
 attachShutdownControl(process.stdin, {
