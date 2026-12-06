@@ -42,11 +42,12 @@
 
   <Target Name="CopySpotifySeekWorkerToPublishOutput" AfterTargets="Publish">
     <ItemGroup>
-      <_SpotifySeekPublishWorkerFile Include="..\worker\runtime\**\*" Exclude="..\worker\runtime\test\**\*" />
+      <_SpotifySeekPublishWorkerFile Include="..\worker\runtime\**\*" Exclude="..\worker\runtime\test\**\*;..\worker\runtime\node_modules\**\*" />
     </ItemGroup>
     <Copy SourceFiles="@(_SpotifySeekPublishWorkerFile)"
           DestinationFiles="@(_SpotifySeekPublishWorkerFile->'$(PublishDir)worker\runtime\%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" />
+    <Exec Command="npm ci --omit=dev --ignore-scripts --no-audit --no-fund" WorkingDirectory="$(PublishDir)worker\runtime" />
   </Target>
 
   <ItemGroup>

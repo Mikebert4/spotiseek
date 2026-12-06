@@ -40,7 +40,10 @@ test('cancelling a real worker transfer stops the batch and keeps completed file
     await until(() => [...f.client.pending.values()].some(request => request.temporary));
     const complete = path.join(f.root, 'A', 'Complete - Song.mp3');
     const bytes = fs.readFileSync(complete);
-    const response = await f.cancel(job, 'http://127.0.0.1:3000');
+    const browser = await f.cancel(job, 'http://127.0.0.1:3000');
+    assert.equal(browser.status, 403); await browser.json();
+    assert.equal(job.state, 'running');
+    const response = await f.cancel(job);
     assert.equal(response.status, 200); await response.json();
     await until(() => job.state === 'cancelled');
     assert.equal(job.processed, 1); assert.equal(job.downloaded, 1); assert.equal(job.failed, 0); assert.equal(job.cancelled, 2);

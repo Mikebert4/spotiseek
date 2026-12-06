@@ -1,8 +1,4 @@
 const express = require("express");
-const querystring = require("querystring");
-const cors = require("cors");
-const cookieParser = require("cookie-parser");
-const got = require("got");
 const symbols = require("log-symbols");
 const chalk = require("chalk");
 const { SoulseekWorkerClient } = require("./soulseek-worker-client");
@@ -12,7 +8,7 @@ const { DownloadHistory } = require("./download-history");
 const { ServerStatus } = require("./server-status");
 const { throwIfCancelled, abortable } = require("./cancellation");
 const { SkippedSongs } = require("./skipped-songs");
-const { DownloadSettings, chooseFolder } = require("./download-settings");
+const { DownloadSettings } = require("./download-settings");
 const { BatchRunner } = require("./batch-runner");
 const { NativeRetrySelection, pageSize: retryPageSize } = require('./native-retry-selection');
 const { setMaxListeners } = require("node:events");
@@ -24,16 +20,8 @@ const http = require('node:http');
 const { QueryTickets } = require('./query-tickets');
 const { sourceKey, signature } = require('./track-match');
 
-const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID;
-const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET;
 const SLSK_USER = process.env.SLSK_USER;
 const SLSK_PW = process.env.SLSK_PW;
-const REDIRECT_URI = "http://127.0.0.1:8888/callback";
-const DEFAULT_CLIENT_URL = "http://127.0.0.1:3000/";
-const SCOPE =
-  "playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private user-library-read";
-const STATE_KEY = "spotify-auth-state";
-const CLIENT_URL_KEY = "spotify-client-url";
 const EXISTING_ACTIONS = ["copy", "skip", "download"];
 const maxNativeBatches = 20;
 const decisionId = /^[a-f0-9]{32}$/;
@@ -47,43 +35,12 @@ function trackMetadata(track) {
   return { artist: track.displayArtist || track.artist, title: track.displayTitle || track.title,
     artists: track.artists || [], album: track.album || '', durationMs: track.durationMs || 0 };
 }
-function localOnly(req, res, next) {
-  const origin = req.get("origin");
-  if (origin && !["http://127.0.0.1:3000", "http://127.0.0.1:3001", "http://localhost:3000", "http://localhost:3001"].includes(origin)) {
-    res.removeHeader("Access-Control-Allow-Origin");
-    return res.status(403).json({ error: "Use the local SpotifySeek page for this action." });
-  }
-  res.set("Cache-Control", "no-store");
-  return next();
-}
-
-function clientUrl(value) {
-  try {
-    const url = new URL(value);
-    if (
-      url.protocol === "http:" &&
-      ["127.0.0.1", "localhost"].includes(url.hostname) &&
-      ["3000", "3001"].includes(url.port) &&
-      !url.username && !url.password
-    ) {
-      return url.origin + "/";
-    }
-  } catch (_) {}
-  return DEFAULT_CLIENT_URL;
-}
-
 class Server {
-  constructor({ status = new ServerStatus(), soulseekClient, downloadHistory, skippedSongs, downloadSettings, matchMemory, folderChooser = chooseFolder, downloadDirectoryFor, transferJournal, nativeSearchDecisions = false } = {}) {
+  constructor({ status = new ServerStatus(), soulseekClient, downloadHistory, skippedSongs, downloadSettings, matchMemory, downloadDirectoryFor, transferJournal, nativeSearchDecisions = false } = {}) {
     this.status = status;
     this.jobControls = new Map();
     this.downloadSettings = downloadSettings || new DownloadSettings();
     this.downloadDirectoryFor = downloadDirectoryFor || ((id, name) => getDownloadDirectory(id, name, this.downloadSettings.data.parentFolder));
-    this.folderChooser = folderChooser;
-    this.folderPickerOpen = false;
-    this.authCode = null; // Granted after Spotify user approves access.
-    this.access_token = null; // Exchanged for auth code. Needed for API calls.
-    this.userId = null; // Spotify user ID
-    this.failedDownloads = []; // Stores song IDs of failed downloads.
     this.downloadHistory = downloadHistory || new DownloadHistory();
     this.matchMemory = matchMemory || new MatchMemory();
     this.downloadHistory.matchMemory = this.matchMemory;
@@ -109,11 +66,17 @@ class Server {
     });
   }
 
-  serveExpress(port = 8888, pipeSession = null) {
-    let app = express();
+  serveExpress(port, pipeSession = null) {
+    if (!pipeSession && port !== 0) throw new Error('The bundled worker requires the private worker pipe.');
+    const app = express();
 
     if (pipeSession) app.use(pipeSession.authorize);
-    else if (!CLIENT_ID || !CLIENT_SECRET) console.log("Set Spotify client ID and secret first. See the README for further information.");
+    app.use((req, res, next) => {
+      res.set("Cache-Control", "no-store");
+      if (req.get("origin") !== undefined)
+        return res.status(403).json({ error: "The worker accepts native app requests only." });
+      return next();
+    });
     if (this.nativeSearchDecisions) {
       if (!pipeSession) throw new Error('Native search decisions require the private worker pipe.');
       app.use((req, res, next) => {
@@ -124,11 +87,7 @@ class Server {
         return next();
       });
     }
-    app
-      .use(express.static(__dirname + "/public"))
-      .use(express.json({ limit: "10mb" }))
-      .use(cors())
-      .use(cookieParser());
+    app.use(express.json({ limit: "10mb" }));
 
     if (this.nativeSearchDecisions) {
       app.post('/native-decisions/poll', (req, res) => {
@@ -181,36 +140,16 @@ class Server {
     }
 
     app.get("/status", (req, res) => {
-      const origin = req.get("origin");
-      const allowedOrigins = ["http://127.0.0.1:3000", "http://127.0.0.1:3001", "http://localhost:3000", "http://localhost:3001"];
-      if (origin && !allowedOrigins.includes(origin)) {
-        res.removeHeader("Access-Control-Allow-Origin");
-        return res.status(403).json({ error: "Status is available from the local SpotifySeek page only." });
-      }
-      if (origin) res.set("Access-Control-Allow-Origin", origin);
-      else res.removeHeader("Access-Control-Allow-Origin");
-      res.set("Vary", "Origin");
-      res.set("Cache-Control", "no-store");
       return res.json({ ...this.status.snapshot(), uploads: getUploadStatus(), matchReviews: this.matchMemory.reviews(), skips: this.skippedSongs.snapshot(), settings: this.downloadSettings.snapshot(), worker: this.slsk.getStatus ? this.slsk.getStatus() : undefined });
     });
 
-    app.get("/settings", localOnly, (req, res) => res.json(this.downloadSettings.snapshot()));
-    app.put("/settings", localOnly, (req, res) => {
+    app.get("/settings", (req, res) => res.json(this.downloadSettings.snapshot()));
+    app.put("/settings", (req, res) => {
       try { return res.json(this.downloadSettings.update(req.body)); }
       catch (error) { return res.status(400).json({ error: error.message }); }
     });
-    app.post("/settings/browse", localOnly, async (req, res) => {
-      if (this.folderPickerOpen) return res.status(409).json({ error: "The folder picker is already open. Check your taskbar." });
-      this.folderPickerOpen = true;
-      try {
-        const folder = await this.folderChooser(this.downloadSettings.data.parentFolder);
-        return res.json(folder ? this.downloadSettings.set(folder) : { cancelled: true });
-      } catch (error) { return res.status(400).json({ error: error.message }); }
-      finally { this.folderPickerOpen = false; }
-    });
-
-    app.get("/skips", localOnly, (req, res) => res.json(this.skippedSongs.snapshot()));
-    app.put("/skips", localOnly, async (req, res) => {
+    app.get("/skips", (req, res) => res.json(this.skippedSongs.snapshot()));
+    app.put("/skips", async (req, res) => {
       let skips;
       try { skips = this.skippedSongs.set(req.body); }
       catch (error) { return res.status(error.code === "INVALID_TRACK" ? 400 : 500).json({ error: error.code === "INVALID_TRACK" ? error.message : "Could not save your skip choice. The song has not been stopped; try again." }); }
@@ -229,7 +168,7 @@ class Server {
       return res.json(skips);
     });
 
-    app.post("/playlist/preview", localOnly, (req, res) => {
+    app.post("/playlist/preview", (req, res) => {
       const { tracks, fileTypePreference, playlistId, playlistName, existingAction = "copy" } = req.body;
       if (!Array.isArray(tracks) || !tracks.every(validTrack) || !EXISTING_ACTIONS.includes(existingAction)) return res.status(400).json({ error: "A valid song list and existing-file choice are required." });
       try {
@@ -246,33 +185,7 @@ class Server {
       } catch (_) { return res.status(500).json({ error: "Could not check this playlist's local files." }); }
     });
 
-    app.get("/login", (req, res) => {
-      if (!CLIENT_ID || !CLIENT_SECRET) {
-        return res.status(503).send("Spotify credentials are missing. Set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in the server terminal, then restart the server.");
-      }
-      let state = generateRandomString(16);
-      const cookieOptions = { httpOnly: true, sameSite: "lax", maxAge: 10 * 60 * 1000 };
-      res.cookie(STATE_KEY, state, cookieOptions);
-      res.cookie(CLIENT_URL_KEY, clientUrl(req.query.returnTo), cookieOptions);
-
-      res.redirect(
-        "https://accounts.spotify.com/authorize?" +
-          querystring.stringify({
-            response_type: "code",
-            client_id: CLIENT_ID,
-            scope: SCOPE,
-            redirect_uri: REDIRECT_URI,
-            state: state,
-          })
-      );
-    });
-
     app.post("/jobs/:id/cancel", async (req, res) => {
-      const origin = req.get("origin");
-      if (origin && !["http://127.0.0.1:3000", "http://127.0.0.1:3001", "http://localhost:3000", "http://localhost:3001"].includes(origin)) {
-        res.removeHeader("Access-Control-Allow-Origin");
-        return res.status(403).json({ error: "Cancel is available from the local SpotifySeek page only." });
-      }
       const job = this.status.jobs.find(item => item.id === req.params.id);
       if (!job) return res.status(404).json({ error: "This batch is no longer available." });
       if (job.state === "cancelled") return res.json({ job });
@@ -286,39 +199,6 @@ class Server {
         return res.json({ job });
       } catch (_) {
         return res.status(500).json({ error: "Cancellation could not be confirmed. Check the server messages." });
-      }
-    });
-
-    app.get("/callback", async (req, res) => {
-      let authCode = req.query.code || null;
-      let state = req.query.state || null;
-      let storedState = req.cookies ? req.cookies[STATE_KEY] : null;
-      const returnUrl = clientUrl(req.cookies && req.cookies[CLIENT_URL_KEY]);
-      res.clearCookie(STATE_KEY);
-      res.clearCookie(CLIENT_URL_KEY);
-
-      if (state === null || state !== storedState) {
-        return res.redirect(
-          returnUrl + "#" +
-            querystring.stringify({
-              error: "state_mismatch",
-            })
-        );
-      }
-      if (req.query.error || !authCode) {
-        return res.redirect(returnUrl + "#error=access_denied");
-      }
-      try {
-        const tokens = await this.setAccessToken(authCode);
-        return res.redirect(
-          returnUrl + "#" +
-            querystring.stringify({
-              access_token: tokens.access_token,
-              refresh_token: tokens.refresh_token,
-            })
-        );
-      } catch (_) {
-        return res.redirect(returnUrl + "#error=token_exchange_failed");
       }
     });
 
@@ -345,7 +225,6 @@ class Server {
         return res.status(err.code === "INVALID_PLAYLIST" ? 400 : 500)
           .json(err.code === "INVALID_PLAYLIST" ? err.message : "Could not create the playlist download folder.");
       }
-      this.failedDownloads = [];
 
       let clientMsg = `Downloading ${req.body.tracks.length} tracks to ${downloadDirectory}...`;
 
@@ -452,7 +331,6 @@ class Server {
               this.status.finishTrack(job, { status: "skipped by choice" }, null, row);
               return;
             }
-            this.failedDownloads.push(uri);
             this.status.finishTrack(job, null, err, row);
             labelDownloadResult(err.message || err);
           } finally {
@@ -498,7 +376,7 @@ class Server {
         } finally { if (controller.finish) controller.finish(); }
       }
     };
-    app.post('/download', localOnly, (req, res) => handleDownload(req, res));
+    app.post('/download', (req, res) => handleDownload(req, res));
 
     const runFollowup = async (req, res, context, approvedSource) => {
       const key = `${context.track.uri}|${context.preference}|${context.directory}`;
@@ -513,7 +391,7 @@ class Server {
           { directory: context.directory, approvedSource, pendingApprovalId });
       } finally { this.matchActions.delete(key); }
     };
-    app.post('/matches/:id/approve', localOnly, async (req, res) => {
+    app.post('/matches/:id/approve', async (req, res) => {
       try {
         const review = this.matchMemory.data.reviews.find(item => item.id === req.params.id);
         if (!review) return res.status(404).json({ error: 'This review has already been handled.' });
@@ -522,7 +400,7 @@ class Server {
         return await runFollowup(req, res, { ...review, reviewId: review.id }, candidate.source);
       } catch (error) { if (!res.headersSent) res.status(500).json({ error: error.message }); }
     });
-    app.post('/matches/:id/reject', localOnly, async (req, res) => {
+    app.post('/matches/:id/reject', async (req, res) => {
       try {
         const review = this.matchMemory.data.reviews.find(item => item.id === req.params.id);
         if (!review) return res.status(404).json({ error: 'This review has already been handled.' });
@@ -531,7 +409,7 @@ class Server {
         return await runFollowup(req, res, { ...review, reviewId: review.id });
       } catch (error) { if (!res.headersSent) res.status(500).json({ error: error.message }); }
     });
-    app.post('/tracks/wrong-version', localOnly, async (req, res) => {
+    app.post('/tracks/wrong-version', async (req, res) => {
       try {
         const { track, playlistId, playlistName, fileTypePreference, expectedFileRevision } = req.body;
         if (!validTrack(track) || !['.mp3', '.flac', '.m4a', '.aiff'].includes(fileTypePreference)) return res.status(400).json({ error: 'A valid song and audio format are required.' });
@@ -574,18 +452,13 @@ class Server {
       } catch (error) { if (!res.headersSent) res.status(error.status || 500).json({ error: error.message }); }
     });
 
-    app.get("/tracker", (req, res) => {
-      res.send(JSON.stringify(this.failedDownloads));
+    app.use((req, res) => res.status(404).json({ error: "This route is unavailable in the native app." }));
+    app.use((error, req, res, next) => {
+      if (res.headersSent) return next(error);
+      const status = error.status === 413 ? 413 : error.status === 400 ? 400 : 500;
+      return res.status(status).json({ error: status === 413 ? "Worker request is too large."
+        : status === 400 ? "Worker request contains invalid JSON." : "The worker could not handle the request." });
     });
-
-    if (pipeSession) {
-      app.use((error, req, res, next) => {
-        if (res.headersSent) return next(error);
-        const status = error.status === 413 ? 413 : error.status === 400 ? 400 : 500;
-        return res.status(status).json({ error: status === 413 ? "Worker request is too large."
-          : status === 400 ? "Worker request contains invalid JSON." : "The worker could not handle the request." });
-      });
-    }
 
     let listener;
     if (pipeSession) {
@@ -671,58 +544,6 @@ class Server {
     }, 15000).unref();
   }
 
-  // Exchanges authorization code for access token, as outlined here:
-  // https://developer.spotify.com/documentation/general/guides/authorization-guide/#authorization-code-flow
-  async setAccessToken(authCode) {
-    let options = {
-      url: "https://accounts.spotify.com/api/token",
-      form: {
-        code: authCode,
-        redirect_uri: REDIRECT_URI,
-        grant_type: "authorization_code",
-      },
-      headers: {
-        Authorization:
-          "Basic " +
-          new Buffer.from(CLIENT_ID + ":" + CLIENT_SECRET).toString("base64"),
-      },
-      json: true,
-    };
-
-    try {
-      const response = await got.post(options.url, {
-        form: options.form,
-        headers: {
-          Authorization:
-            "Basic " +
-            new Buffer.from(CLIENT_ID + ":" + CLIENT_SECRET).toString("base64"),
-        },
-      });
-
-      let body = JSON.parse(response.body);
-      if (!body.access_token) throw new Error("Spotify did not return an access token.");
-
-      this.access_token = body.access_token;
-      this.refresh_token = body.refresh_token;
-      this.status.addSecret(body.access_token);
-      this.status.addSecret(body.refresh_token);
-      return body;
-    } catch (err) {
-      console.log(`Spotify token exchange failed (HTTP ${err.response ? err.response.statusCode : "unavailable"}).`);
-      throw err;
-    }
-  }
-}
-
-function generateRandomString(length) {
-  let text = "";
-  let possible =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-
-  for (let i = 0; i < length; i++) {
-    text += possible.charAt(Math.floor(Math.random() * possible.length));
-  }
-  return text;
 }
 
 function writeDownloadProgress(count, total, artist, title) {

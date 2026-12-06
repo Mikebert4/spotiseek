@@ -22,7 +22,7 @@ async function fixture() {
   settings.set(root);
   const status = new ServerStatus();
   const client = new SoulseekWorkerClient('dummy', 'dummy', { workerFile: path.join(__dirname, 'fixtures', 'fake-song-worker.cjs'), maxConcurrent: 1, restartDelayMs: 20, readyTimeoutMs: 6000, heartbeatTimeoutMs: 3000, requestTimeoutMs: 10000 });
-  const app = new Server({ status, soulseekClient: client, downloadHistory: history, skippedSongs: skips, downloadSettings: settings, folderChooser: async () => root });
+  const app = new Server({ status, soulseekClient: client, downloadHistory: history, skippedSongs: skips, downloadSettings: settings });
   const listener = app.serveExpress(0); await once(listener, 'listening');
   const base = `http://127.0.0.1:${listener.address().port}`;
   const call = async (route, method = 'GET', body, origin) => {
@@ -143,7 +143,6 @@ test('download folder settings survive restart and only new batches use the new 
     const next = await f.start('__liked_songs__', [track('New')]); await until(() => next.state === 'completed');
     assert.equal(next.directory, path.join(nextRoot, 'Spotify Liked'));
     assert.equal((await f.call('/settings', 'PUT', { parentFolder: 'relative' })).code, 400);
-    assert.equal((await f.call('/settings/browse', 'POST')).data.parentFolder, f.root);
   } finally { await f.close(); }
 });
 
@@ -154,6 +153,7 @@ test('invalid requests, unrelated websites and duplicate batches cannot change c
     assert.equal(f.skips.has('A'), false);
     assert.equal((await f.call('/skips', 'PUT', { uri: 'A', skipped: true })).code, 400);
     assert.equal((await f.call('/settings', 'PUT', { parentFolder: f.root }, 'https://example.com')).code, 403);
+    assert.equal((await f.call('/settings', 'PUT', { parentFolder: f.root }, 'http://127.0.0.1:3001')).code, 403);
     const job = await f.start('A', [track('Hold')]); await until(() => job.tracks[0].percent === 42);
     const duplicate = await f.call('/download', 'POST', { playlistId: 'A', playlistName: 'A', tracks: [track('Other')] });
     assert.equal(duplicate.code, 409); assert.equal(f.status.jobs.length, 1);
@@ -197,4 +197,23 @@ test('a previously unrecorded destination song previews as Exists and completes 
     assert.equal(job.tracks[0].percent, 100); assert.equal(f.client.requestId, 0);
     assert.equal(fs.readFileSync(filename, 'utf8'), 'keep this local encoding');
   } finally { await f.close(); }
+});
+
+
+test('the bundled worker does not expose the old browser routes or authorize browser requests', async () => {
+  const f = await fixture();
+  try {
+    for (const route of ['/', '/login', '/callback', '/tracker']) {
+      assert.equal((await f.call(route)).code, 404);
+    }
+    assert.equal((await f.call('/settings/browse', 'POST')).code, 404);
+    assert.equal((await f.call('/status', 'GET', undefined, 'http://127.0.0.1:3000')).code, 403);
+    assert.equal((await f.call('/status')).code, 200);
+  } finally { await f.close(); }
+});
+
+test('the bundled worker requires its private pipe unless opening an ephemeral fixture', () => {
+  const server = new Server({ soulseekClient: { close: async () => {} }, downloadHistory: {} });
+  assert.throws(() => server.serveExpress(), /private worker pipe/);
+  assert.throws(() => server.serveExpress(8888), /private worker pipe/);
 });

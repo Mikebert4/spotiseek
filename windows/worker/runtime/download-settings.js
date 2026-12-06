@@ -2,7 +2,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { stateFile } = require('./state-paths');
 const crypto = require('node:crypto');
-const { execFile } = require('node:child_process');
 const { musicDirectory } = require('./download-paths');
 
 const isAbsoluteFolder = value => typeof value === 'string' && path.isAbsolute(value) && !/[\x00-\x1f]/.test(value);
@@ -53,21 +52,4 @@ class DownloadSettings {
   }
 }
 
-function chooseFolder(parentFolder) {
-  if (process.platform !== 'win32') return Promise.reject(new Error('Enter the folder path and choose Save location.'));
-  const script = `Add-Type -AssemblyName System.Windows.Forms
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = 'Choose the parent folder for SpotifySeek playlists'
-$dialog.SelectedPath = $env:SPOTIFYSEEK_BROWSE_ROOT
-try { if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write($dialog.SelectedPath) } }
-finally { $dialog.Dispose(); $owner.Dispose() }`;
-  return new Promise((resolve, reject) => {
-    const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    execFile(executable, ['-NoProfile', '-STA', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-      windowsHide: true, timeout: 120000, encoding: 'utf8', env: { ...process.env, SPOTIFYSEEK_BROWSE_ROOT: parentFolder },
-    }, (error, stdout) => error ? reject(new Error('The folder picker could not complete. Enter a folder path and choose Save location.')) : resolve(stdout.replace(/^\uFEFF/, '').trim() || null));
-  });
-}
-module.exports = { DownloadSettings, chooseFolder };
+module.exports = { DownloadSettings };
