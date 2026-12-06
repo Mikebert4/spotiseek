@@ -4,6 +4,7 @@ using System.Net;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
 using SpotifySeek.Native.Core;
 
 namespace SpotifySeek.Native.Tests;
@@ -14,7 +15,9 @@ public sealed class SpotifyWorkerPipeSessionTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
-    public async Task NativeClientConnectsToTheNodeWorkerAndObservesItsShutdown()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NativeClientConnectsToTheNodeWorkerAndObservesItsShutdown(bool nativeQueries)
     {
         if (!TestContext.Properties.TryGetValue("WorkerRuntime", out var path) || path is not string runtime)
         {
@@ -31,6 +34,7 @@ public sealed class SpotifyWorkerPipeSessionTests
             RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = runtime
         };
         start.ArgumentList.Add(entryPoint);
+        if (nativeQueries) start.ArgumentList.Add("--native-queries");
         foreach (var name in new[] { "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SLSK_USER", "SLSK_PW", "NODE_OPTIONS" })
             start.Environment.Remove(name);
         start.Environment["SPOTIFYSEEK_DATA_ROOT"] = root.FullName;
@@ -70,6 +74,70 @@ public sealed class SpotifyWorkerPipeSessionTests
             Assert.AreEqual("spotify:track:fixture", saved.Tracks.Single().Uri);
             Assert.IsTrue(File.Exists(Path.Combine(root.FullName, SpotifySeekDataPaths.SkippedSongsName)));
             Assert.IsTrue(File.Exists(Path.Combine(root.FullName, SpotifySeekDataPaths.DownloadSettingsName)));
+
+            if (nativeQueries)
+            {
+                using var noLegacyDownload = await client.PostAsync(new Uri(SpotifyWorkerApiClient.WorkerRoot, "download"), null, deadline.Token);
+                Assert.AreEqual(HttpStatusCode.Conflict, noLegacyDownload.StatusCode);
+
+                var queryBroker = new SpotifyWorkerQueryBroker(client, TimeSpan.FromMilliseconds(15));
+                var coordinator = new SpotifyTrackSearchCoordinator(queryBroker);
+                var alias = await coordinator.SearchAsync(
+                    new(new("LUCØ", "Superstar", 210_000), ".mp3"), cancellationToken: deadline.Token);
+                Assert.IsTrue(alias.Selected);
+                Assert.AreEqual("luco superstar", alias.SelectedQuery);
+                var match = alias.Match ?? throw new InvalidDataException("Expected an automatic match.");
+                Assert.IsTrue(match.AutoDownloadEligible);
+                Assert.AreEqual("320", match.Source.Bitrate);
+                Assert.AreEqual(210, match.Source.DurationSeconds);
+                Assert.IsTrue(match.Source.SlotsAvailable);
+                var queryLog = Path.Combine(root.FullName, "queries.jsonl");
+                CollectionAssert.AreEqual(new[] { "LUCØ Superstar", "luco superstar" },
+                    File.ReadAllLines(queryLog).Select(line => JsonSerializer.Deserialize<string>(line)).ToArray());
+
+                var review = await coordinator.SearchAsync(
+                    new(new("Massive Attack", "Teardrop", 330_000, "Mezzanine"), ".mp3"), cancellationToken: deadline.Token);
+                Assert.IsFalse(review.Selected);
+                Assert.AreEqual("MATCH_REVIEW", review.FailureCode);
+                Assert.AreEqual(86, review.Candidates.Single().Score);
+                Assert.IsFalse(root.EnumerateDirectories().Any(), "A query must not create a download folder.");
+
+                await queryBroker.SearchAsync(new("fixture restrict", TimeSpan.FromSeconds(1)), deadline.Token);
+                using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+                {
+                    var queued = new SpotifySeekSearchRequest("fixture must never send", TimeSpan.FromSeconds(1),
+                        OnQueued: status =>
+                        {
+                            if (status.Reason == SpotifySeekSearchWaitReason.Restriction) cancel.Cancel();
+                        });
+                    await Assert.ThrowsAsync<OperationCanceledException>(() => queryBroker.SearchAsync(queued, cancel.Token));
+                    Assert.IsFalse(deadline.IsCancellationRequested, "The synthetic restriction should be observable before the test deadline.");
+                }
+
+                var firstQueued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var secondQueued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var duplicate = new SpotifySeekSearchRequest("fixture shared query", TimeSpan.FromSeconds(1), Fresh: true,
+                    OnQueued: _ => firstQueued.TrySetResult());
+                var first = queryBroker.SearchAsync(duplicate, deadline.Token);
+                var second = queryBroker.SearchAsync(duplicate with { OnQueued = _ => secondQueued.TrySetResult() }, deadline.Token);
+                await Task.WhenAll(firstQueued.Task, secondQueued.Task).WaitAsync(deadline.Token);
+                File.WriteAllText(Path.Combine(root.FullName, "resume-queries"), "");
+                var shared = await Task.WhenAll(first, second);
+                Assert.IsTrue(shared.All(response => !response.CacheHit && response.QueuedTime > TimeSpan.Zero));
+                var cached = await queryBroker.SearchAsync(duplicate with { Fresh = false }, deadline.Token);
+                Assert.IsTrue(cached.CacheHit);
+                Assert.AreEqual(TimeSpan.Zero, cached.SearchTime);
+                var sent = File.ReadAllLines(queryLog).Select(line => JsonSerializer.Deserialize<string>(line)).ToArray();
+                Assert.AreEqual(1, sent.Count(query => query == duplicate.Query));
+                Assert.IsFalse(sent.Contains("fixture must never send"));
+            }
+            else
+            {
+                var queryBroker = new SpotifyWorkerQueryBroker(client);
+                var rejected = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() =>
+                    queryBroker.SearchAsync(new("synthetic", TimeSpan.FromSeconds(1)), deadline.Token));
+                Assert.AreEqual("SEARCH_FAILED", rejected.Code);
+            }
 
             await child.StandardInput.WriteLineAsync("shutdown");
             await child.StandardInput.FlushAsync(deadline.Token);

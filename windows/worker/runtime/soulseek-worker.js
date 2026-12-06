@@ -1,6 +1,7 @@
 const { parentPort, workerData } = require("node:worker_threads");
 const getStats = require("./soulseek-compat").installCompatibility();
 const Slsk = require("./slsk");
+const { abortable, throwIfCancelled } = require("./cancellation");
 const client = new Slsk(workerData.username, workerData.password, { pacing: workerData.searchPacing,
   reconnectDelayMs: workerData.reconnectDelayMs,
   onNetworkPause: details => parentPort.postMessage({ type: 'network-pause', ...details }) });
@@ -32,10 +33,35 @@ parentPort.on("message", async message => {
     if (control && control.budget && control.budget.grantFinalGrace()) control.report();
     return;
   }
-  if (message.type !== "download") return;
+  if (message.type !== "download" && message.type !== "query") return;
   const control = { controller: new AbortController() };
   controls.set(message.id, control);
   try {
+    if (message.type === "query") {
+      const [query, timeout, fresh, queueDeadline] = message.args;
+      const searcher = client.searcher;
+      const signal = control.controller.signal;
+      const progress = value => parentPort.postMessage({
+        type: "progress", id: message.id, progress: { state: "searching", ...value }
+      });
+      if (!searcher) throw Object.assign(new Error("Soulseek is disconnected."), { code: "SEARCH_FAILED" });
+      throwIfCancelled(signal);
+      if (queueDeadline && queueDeadline <= Date.now())
+        throw Object.assign(new Error("Waiting for a search slot reached its limit."), { code: "SEARCH_QUEUE_TIMEOUT" });
+      const drain = () => searcher.drain();
+      signal.addEventListener("abort", drain, { once: true });
+      try {
+        const result = await abortable(searcher.search(query, timeout, fresh, {
+          signal, queueDeadline,
+          onQueued: queue => progress({ ...queue, searchQueued: true }),
+          onStarted: () => progress({ searchQueued: false })
+        }), signal);
+        parentPort.postMessage({ type: "result", id: message.id, result });
+      } finally {
+        signal.removeEventListener("abort", drain);
+      }
+      return;
+    }
     const [artist, title, preference, directory, existingAction, track] = message.args;
     const result = await client.download(artist, title, preference, directory, temporary => new Promise((resolve, reject) => {
       const timer = setTimeout(() => { temporaryAcks.delete(message.id); reject(new Error("Could not register the temporary download file.")); }, 5000);

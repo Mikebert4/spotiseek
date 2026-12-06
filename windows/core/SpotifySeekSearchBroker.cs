@@ -27,6 +27,11 @@ public sealed record SpotifySeekSearchResponse(
     TimeSpan SearchTime,
     bool CacheHit);
 
+public interface ISpotifySeekQueryBroker
+{
+    Task<SpotifySeekSearchResponse> SearchAsync(SpotifySeekSearchRequest request, CancellationToken cancellationToken = default);
+}
+
 public sealed record SpotifySeekSearchBrokerStatus(
     int Active,
     int Queued,
@@ -72,7 +77,7 @@ public sealed record SpotifySeekSearchBrokerOptions
 /// live request starts; queued work never occupies an active-search slot. It owns
 /// and disposes the supplied search client and pacer.
 /// </summary>
-public sealed class SpotifySeekSearchBroker : IAsyncDisposable
+public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDisposable
 {
     private static readonly TimeSpan MaximumSupportedDuration = TimeSpan.FromDays(1);
     private readonly object gate = new();

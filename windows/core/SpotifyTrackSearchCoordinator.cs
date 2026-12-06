@@ -72,12 +72,12 @@ public sealed record SpotifyTrackSearchCoordinatorOptions
 public sealed class SpotifyTrackSearchCoordinator
 {
     private static readonly TimeSpan MaximumSupportedDuration = TimeSpan.FromDays(1);
-    private readonly SpotifySeekSearchBroker broker;
+    private readonly ISpotifySeekQueryBroker broker;
     private readonly SpotifyTrackSearchCoordinatorOptions options;
     private readonly TimeProvider timeProvider;
 
     public SpotifyTrackSearchCoordinator(
-        SpotifySeekSearchBroker broker,
+        ISpotifySeekQueryBroker broker,
         SpotifyTrackSearchCoordinatorOptions? options = null,
         TimeProvider? timeProvider = null)
     {

@@ -3,8 +3,9 @@ const net = require('node:net');
 
 const pipeKeyHeader = 'x-spotifyseek-worker-key';
 const routes = {
-  GET: /^\/(?:status|settings|skips)$/,
-  PUT: /^\/(?:settings|skips)$/,
+  GET: /^\/(?:status|settings|skips|query-tickets\/[a-f0-9]{32})$/,
+  PUT: /^\/(?:settings|skips|query-tickets\/[a-f0-9]{32})$/,
+  DELETE: /^\/query-tickets\/[a-f0-9]{32}$/,
   POST: /^\/(?:playlist\/preview|download|jobs\/[^/]+\/cancel|matches\/[^/]+\/(?:approve|reject)|tracks\/wrong-version)$/
 };
 

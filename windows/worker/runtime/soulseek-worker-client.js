@@ -193,6 +193,18 @@ class SoulseekWorkerClient extends EventEmitter {
 
   downloadWithSignal(signal, ...args) {
     const onProgress = typeof args[4] === "function" ? args.splice(4, 1)[0] : () => {};
+    return this.runWithSignal(signal, "download", args, onProgress, args[3]);
+  }
+
+  searchQuery(query, timeoutMs, fresh, consumer) {
+    return this.runWithSignal(consumer.signal, "query", [query, timeoutMs, fresh, consumer.queueDeadline],
+      progress => {
+        if (progress.searchQueued) consumer.onQueued(progress);
+        else consumer.onStarted();
+      });
+  }
+
+  runWithSignal(signal, type, args, onProgress, directory) {
     const perform = async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         throwIfCancelled(signal);
@@ -201,11 +213,11 @@ class SoulseekWorkerClient extends EventEmitter {
         try {
           return await new Promise((resolve, reject) => {
             const id = ++this.requestId;
-            const request = { resolve, reject, signal, directory: args[3], onProgress };
+            const request = { resolve, reject, signal, directory, onProgress };
             this.pending.set(id, request);
             this.armRequest(id, request, 'searching');
-            onProgress({ state: "searching", percent: null });
-            this.worker.postMessage({ type: "download", id, args });
+            if (type === "download") onProgress({ state: "searching", percent: null });
+            this.worker.postMessage({ type, id, args });
           });
         } catch (error) {
           if (error.cleanup) await error.cleanup;
@@ -213,7 +225,9 @@ class SoulseekWorkerClient extends EventEmitter {
         }
       }
     };
-    const result = (async () => {
+    // Ticket count and the paced search queue bound queries independently.
+    // A transfer that awaits a native decision can keep its transfer slot.
+    const result = type === "query" ? perform() : (async () => {
       await this.acquire(signal);
       try { return await perform(); } finally { this.slots--; this.drain(); }
     })();

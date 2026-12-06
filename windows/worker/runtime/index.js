@@ -25,6 +25,6 @@ const transferJournal = new TransferJournal(stateFile('active-transfers.json'));
 const recovery = transferJournal.recover();
 if (recovery.removed) status.log('info', `Removed ${recovery.removed} interrupted SpotifySeek transfer file(s).`);
 if (recovery.pending) status.log('warn', 'Some interrupted transfer files could not be recovered safely and were kept.');
-let server = new Server({ status, transferJournal });
+let server = new Server({ status, transferJournal, nativeSearchDecisions: process.env.SPOTIFYSEEK_SEARCH_DECISIONS === 'native' });
 server.serveExpress(undefined, pipeSession);
 attachShutdownControl(process.stdin, server);

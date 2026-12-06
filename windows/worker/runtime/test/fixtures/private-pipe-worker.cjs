@@ -14,12 +14,18 @@ const fixtureRoot = resolveStateRoot();
 const settings = new DownloadSettings();
 settings.update({ parentFolder: fixtureRoot, parallelDownloads: 7 });
 const holdTransfer = process.argv.includes('--hold-transfer');
+const nativeQueries = process.argv.includes('--native-queries');
 const transferJournal = new TransferJournal(stateFile('active-transfers.json'));
 transferJournal.recover();
 const server = new Server({
   downloadSettings: settings,
-  soulseekClient: holdTransfer
-    ? new SoulseekWorkerClient('fixture', 'fixture', { workerFile: path.join(__dirname, 'fake-song-worker.cjs'), transferJournal })
+  nativeSearchDecisions: nativeQueries,
+  soulseekClient: holdTransfer || nativeQueries
+    ? new SoulseekWorkerClient('fixture', 'fixture', {
+      workerFile: path.join(__dirname, nativeQueries ? 'fake-query-worker.cjs' : 'fake-song-worker.cjs'),
+      workerData: nativeQueries ? { queryLog: path.join(fixtureRoot, 'queries.jsonl') } : undefined,
+      transferJournal
+    })
     : { close: async () => {} }
 });
 if (holdTransfer) fs.writeFileSync(path.join(fixtureRoot, 'fixture-worker.pid'), String(process.pid));

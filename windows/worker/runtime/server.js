@@ -20,6 +20,7 @@ const { MatchMemory, digest } = require('./match-memory');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const http = require('node:http');
+const { QueryTickets } = require('./query-tickets');
 const { sourceKey, signature } = require('./track-match');
 
 const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID;
@@ -69,7 +70,7 @@ function clientUrl(value) {
 }
 
 class Server {
-  constructor({ status = new ServerStatus(), soulseekClient, downloadHistory, skippedSongs, downloadSettings, matchMemory, folderChooser = chooseFolder, downloadDirectoryFor, transferJournal } = {}) {
+  constructor({ status = new ServerStatus(), soulseekClient, downloadHistory, skippedSongs, downloadSettings, matchMemory, folderChooser = chooseFolder, downloadDirectoryFor, transferJournal, nativeSearchDecisions = false } = {}) {
     this.status = status;
     this.jobControls = new Map();
     this.downloadSettings = downloadSettings || new DownloadSettings();
@@ -89,6 +90,8 @@ class Server {
     this.closeWorkerPipe = null;
     this.shuttingDown = false;
     this.shutdownPromise = null;
+    this.nativeSearchDecisions = nativeSearchDecisions;
+    this.queryTickets = null;
 
     if (!CLIENT_ID || !CLIENT_SECRET) {
       console.log(
@@ -107,11 +110,36 @@ class Server {
     let app = express();
 
     if (pipeSession) app.use(pipeSession.authorize);
+    if (this.nativeSearchDecisions) {
+      if (!pipeSession) throw new Error('Native search decisions require the private worker pipe.');
+      app.use((req, res, next) => {
+        if (req.method === 'POST' && /^\/(?:download|tracks\/wrong-version|matches\/[^/]+\/(?:approve|reject))$/.test(req.path))
+          return res.status(409).json({ error: 'This worker uses native search decisions.' });
+        return next();
+      });
+    }
     app
       .use(express.static(__dirname + "/public"))
       .use(express.json({ limit: "10mb" }))
       .use(cors())
       .use(cookieParser());
+
+    if (this.nativeSearchDecisions) {
+      this.queryTickets = new QueryTickets((...args) => this.slsk.searchQuery(...args));
+      app.put('/query-tickets/:id', (req, res) => {
+        if (this.shuttingDown) return res.status(503).json({ error: 'The worker is stopping.' });
+        const reply = this.queryTickets.start(req.params.id, req.body);
+        return res.status(reply.status).json(reply.value);
+      });
+      app.get('/query-tickets/:id', (req, res) => {
+        const ticket = this.queryTickets.read(req.params.id);
+        return ticket ? res.json(ticket) : res.status(404).json({ error: 'The worker no longer has this query.' });
+      });
+      app.delete('/query-tickets/:id', (req, res) => {
+        this.queryTickets.remove(req.params.id);
+        return res.sendStatus(204);
+      });
+    }
 
     app.get("/status", (req, res) => {
       const origin = req.get("origin");
@@ -525,6 +553,7 @@ class Server {
   async shutdown() {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;
+    this.queryTickets?.close();
     this.shutdownPromise = (async () => {
       const active = [...this.jobControls.entries()];
       for (const [jobId, controller] of active) {
