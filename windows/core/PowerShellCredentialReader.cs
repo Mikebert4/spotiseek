@@ -3,8 +3,13 @@ using System.Text.Json;
 
 namespace SpotifySeek.Native.Core;
 
+public interface ICredentialReader
+{
+    Task<IReadOnlyDictionary<string, string>> ReadAsync(string settingsPath, CancellationToken cancellationToken = default);
+}
+
 /// <summary>Reads the legacy Windows PowerShell DPAPI-encrypted settings file without logging its contents.</summary>
-public sealed class PowerShellCredentialReader
+public sealed class PowerShellCredentialReader : ICredentialReader
 {
     public static readonly string[] RequiredNames =
         ["SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SLSK_USER", "SLSK_PW"];
