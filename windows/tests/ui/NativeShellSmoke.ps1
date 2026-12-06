@@ -7,11 +7,12 @@ param(
     [ValidateRange(1, 60)]
     [int]$ShutdownTimeoutSeconds = 10,
     [switch]$Reviews,
-    [switch]$Playlists
+    [switch]$Playlists,
+    [switch]$SpotifySignIn
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Reviews -and $Playlists) { throw 'Choose one specialised UI fixture per run.' }
+if (@($Reviews, $Playlists, $SpotifySignIn | Where-Object { $_ }).Count -gt 1) { throw 'Choose one specialised UI fixture per run.' }
 $resolvedExecutable = (Resolve-Path -LiteralPath $ExecutablePath).Path
 $process = $null
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('SpotifySeek-native-smoke-' + [Guid]::NewGuid().ToString('N'))
@@ -44,7 +45,7 @@ function Wait-SmokeElement {
         }
         Start-Sleep -Milliseconds 100
     } while ([DateTimeOffset]::UtcNow -lt $deadline)
-    if ($Reviews -or $Playlists) {
+    if ($Reviews -or $Playlists -or $SpotifySignIn) {
         $visibleNames = foreach ($element in $window.FindAll(
             [System.Windows.Automation.TreeScope]::Descendants,
             [System.Windows.Automation.Condition]::TrueCondition)) {
@@ -76,21 +77,20 @@ function Select-FixturePlaylist {
     if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $expand.Collapse() }
 }
 
-try {
-    Add-Type -AssemblyName UIAutomationClient
-    Add-Type -AssemblyName UIAutomationTypes
+function Start-SmokeApp {
+    param([string]$Data, [string[]]$AdditionalArguments = @())
+    $arguments = @($mode, ('"--data-directory={0}"' -f $Data)) + $AdditionalArguments
+    Start-Process -FilePath $resolvedExecutable -ArgumentList $arguments -WorkingDirectory (Split-Path -Parent $resolvedExecutable) -PassThru
+}
 
-    $mode = if ($Reviews) { '--smoke-test-reviews' } elseif ($Playlists) { '--smoke-test-playlists' } else { '--smoke-test-no-backend' }
-    $process = Start-Process -FilePath $resolvedExecutable -ArgumentList @($mode, "`"--data-directory=$testData`"") -WorkingDirectory (Split-Path -Parent $resolvedExecutable) -PassThru
+function Wait-SmokeWindow {
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
     do {
         $process.Refresh()
         if ($process.HasExited) {
             throw "SpotifySeek exited during startup with code $($process.ExitCode)."
         }
-        if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
-            break
-        }
+        if ($process.MainWindowHandle -ne [IntPtr]::Zero) { break }
         Start-Sleep -Milliseconds 200
     } while ([DateTimeOffset]::UtcNow -lt $deadline)
 
@@ -100,8 +100,32 @@ try {
     if ($process.MainWindowTitle -ne 'SpotifySeek') {
         throw "Unexpected window title '$($process.MainWindowTitle)'."
     }
+    return [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+}
 
-    $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+function Close-SmokeApp {
+    if (-not $process.CloseMainWindow()) {
+        throw 'Windows did not accept a close request for the native app window.'
+    }
+    if (-not $process.WaitForExit($ShutdownTimeoutSeconds * 1000)) {
+        throw "SpotifySeek did not exit within $ShutdownTimeoutSeconds seconds after its window was closed."
+    }
+}
+
+try {
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+
+    $mode = if ($Reviews) { '--smoke-test-reviews' }
+    elseif ($Playlists) { '--smoke-test-playlists' }
+    elseif ($SpotifySignIn) { '--smoke-test-spotify-sign-in' }
+    else { '--smoke-test-no-backend' }
+    if ($Playlists -or $SpotifySignIn) {
+        Set-Content -LiteralPath (Join-Path $testData 'spotify-approval-fixture.txt') -Value 'synthetic only'
+    }
+    $process = Start-SmokeApp -Data $testData
+    $window = Wait-SmokeWindow
+    $null = Wait-SmokeElement -Name 'Download engine: smoke-test-only'
     $condition = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
         'WorkerStateStatus')
@@ -188,17 +212,82 @@ try {
         $null = Wait-SmokeElement -Name 'Newly available liked song'
     }
 
-    if (-not $process.CloseMainWindow()) {
-        throw 'Windows did not accept a close request for the native app window.'
-    }
-    if (-not $process.WaitForExit($ShutdownTimeoutSeconds * 1000)) {
-        throw "SpotifySeek did not exit within $ShutdownTimeoutSeconds seconds after its window was closed."
+    if ($SpotifySignIn) {
+        $tokenPath = Join-Path $testData 'spotify-token.dat'
+        $null = Wait-SmokeElement -NamePrefix 'Connect to load your latest playlists.'
+        Invoke-SmokeButton (Wait-SmokeElement -AutomationId 'ConnectSpotifyButton')
+        $null = Wait-SmokeElement -Name 'Spotify sign-in timed out or was cancelled. Try connecting again.'
+        if (Test-Path -LiteralPath $tokenPath) { throw 'Denied Spotify approval saved a token.' }
+
+        Invoke-SmokeButton (Wait-SmokeElement -AutomationId 'ConnectSpotifyButton')
+        $null = Wait-SmokeElement -Name 'Spotify connected. 3 playlists loaded.'
+        Select-FixturePlaylist 'Liked Songs'
+        $null = Wait-SmokeElement -Name 'Newly available liked song'
+
+        $tokenBytes = [IO.File]::ReadAllBytes($tokenPath)
+        $tokenText = [Text.Encoding]::UTF8.GetString($tokenBytes)
+        if ($tokenText.Contains('fixture-new-token') -or $tokenText.Contains('fixture-refresh-token')) {
+            throw 'Spotify approval was saved in plaintext.'
+        }
+        $tokenHash = (Get-FileHash -LiteralPath $tokenPath).Hash
+        Close-SmokeApp
+        $process.Dispose()
+        $process = $null
+
+        $process = Start-SmokeApp -Data $testData
+        $window = Wait-SmokeWindow
+        $null = Wait-SmokeElement -NamePrefix 'Your Spotify sign-in is saved securely.'
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Refresh playlists')
+        $null = Wait-SmokeElement -Name 'Spotify connected. 3 playlists loaded.'
+        if ((Get-FileHash -LiteralPath $tokenPath).Hash -ne $tokenHash) {
+            throw 'Loading playlists with the saved sign-in unexpectedly changed the token file.'
+        }
+        Close-SmokeApp
+        $process.Dispose()
+        $process = $null
+
+        $pendingData = Join-Path $testRoot 'pending'
+        New-Item -ItemType Directory -Path $pendingData | Out-Null
+        Set-Content -LiteralPath (Join-Path $pendingData 'spotify-approval-fixture.txt') -Value 'synthetic only'
+        $process = Start-SmokeApp -Data $pendingData -AdditionalArguments '--fixture-spotify-wait-for-approval'
+        $window = Wait-SmokeWindow
+        $null = Wait-SmokeElement -NamePrefix 'Connect to load your latest playlists.'
+        Invoke-SmokeButton (Wait-SmokeElement -AutomationId 'ConnectSpotifyButton')
+        $null = Wait-SmokeElement -NamePrefix 'Waiting for Spotify approval'
+        $approvalStarted = Join-Path $pendingData 'fixture-approval-started.txt'
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(5)
+        while (-not (Test-Path -LiteralPath $approvalStarted) -and [DateTimeOffset]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not (Test-Path -LiteralPath $approvalStarted)) {
+            throw 'The Spotify approval did not reach the simulated browser.'
+        }
+        Close-SmokeApp
+        if (Test-Path -LiteralPath (Join-Path $pendingData 'spotify-token.dat')) {
+            throw 'Closing with a pending Spotify approval saved a token.'
+        }
+        $process.Dispose()
+        $process = $null
+
+        $unmarkedData = Join-Path $testRoot 'unmarked'
+        New-Item -ItemType Directory -Path $unmarkedData | Out-Null
+        $process = Start-SmokeApp -Data $unmarkedData
+        $window = Wait-SmokeWindow
+        $null = Wait-SmokeElement -Name 'Spotify smoke tests require an explicitly marked temporary data directory.'
+        Close-SmokeApp
+        if (Get-ChildItem -LiteralPath $unmarkedData -Force) {
+            throw 'The Spotify smoke fixture wrote to an unmarked data directory.'
+        }
+    } else {
+        Close-SmokeApp
     }
 
     if ($Reviews) {
         Write-Output 'PASS: native Later, approve and reject actions, activity updates, and window-close exit with a review dialog open.'
     } elseif ($Playlists) {
-        Write-Output 'PASS: playlist labels, denied selection, quota-safe refresh, retry of the same playlist, and renewed Liked Songs approval.'
+        Write-Output 'PASS: playlist labels, denied selection, quota-safe refresh, retry of the same playlist, and renewed Liked Songs approval through PKCE.'
+    } elseif ($SpotifySignIn) {
+        Write-Output 'PASS: denied sign-in, PKCE retry and library load, saved approval after restart, and red-X cancellation during approval.'
     } else {
         Write-Output 'PASS: native window, accessible status, settings, review/activity controls and window-close exit without loading credentials or starting the backend.'
     }

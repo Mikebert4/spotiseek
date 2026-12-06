@@ -22,7 +22,7 @@ public sealed partial class MainWindow : Window
     private readonly BackendStartupCoordinator _backendStartupCoordinator;
     private readonly SpotifySeekDataPaths _dataPaths;
     private readonly CancellationTokenSource _windowLifetime = new();
-    private readonly SpotifyPkceTokenClient _spotifyTokenClient = new();
+    private readonly SpotifyPkceTokenClient _spotifyTokenClient;
     private readonly SpotifyWebApiClient _spotifyWebApiClient;
     private SpotifyWorkerApiClient _spotifyWorkerApiClient;
     private readonly SpotifyWorkerJobMonitor _spotifyWorkerJobMonitor = new();
@@ -71,12 +71,21 @@ public sealed partial class MainWindow : Window
         var app = (App)Application.Current;
 #if DEBUG
         _reviewSmokeActive = Environment.GetCommandLineArgs().Contains("--smoke-test-reviews", StringComparer.Ordinal);
-        _playlistSmokeActive = Environment.GetCommandLineArgs().Contains("--smoke-test-playlists", StringComparer.Ordinal);
+        var arguments = Environment.GetCommandLineArgs();
+        _playlistRecoverySmoke = arguments.Contains("--smoke-test-playlists", StringComparer.Ordinal);
+        if (_playlistRecoverySmoke || arguments.Contains("--smoke-test-spotify-sign-in", StringComparer.Ordinal))
+        {
+            _playlistSmoke = new PlaylistSmokeHandler(app.DataPaths.Root, _playlistRecoverySmoke,
+                arguments.Contains("--fixture-spotify-wait-for-approval", StringComparer.Ordinal));
+        }
         _spotifyWorkerApiClient = _reviewSmokeActive ? CreateReviewSmokeClient() : new(app.WorkerHttpClient);
-        _spotifyWebApiClient = _playlistSmokeActive ? CreatePlaylistSmokeClient() : new();
+        var spotifyHttp = _playlistSmoke is null ? null : new HttpClient(_playlistSmoke);
+        _spotifyWebApiClient = new(spotifyHttp);
+        _spotifyTokenClient = new(spotifyHttp);
 #else
         _spotifyWorkerApiClient = new(app.WorkerHttpClient);
         _spotifyWebApiClient = new();
+        _spotifyTokenClient = new();
 #endif
 
         ExtendsContentIntoTitleBar = true;
@@ -133,9 +142,9 @@ public sealed partial class MainWindow : Window
             if (RootFrame.Content is MainPage reviewPage) InitialiseReviewSmoke(reviewPage);
             return;
         }
-        if (_playlistSmokeActive)
+        if (_playlistSmoke is not null)
         {
-            if (RootFrame.Content is MainPage page) InitialisePlaylistSmoke(page);
+            if (RootFrame.Content is MainPage page) _startupTask ??= InitialisePlaylistSmokeAsync(page);
             return;
         }
 #endif
@@ -206,32 +215,7 @@ public sealed partial class MainWindow : Window
             var runtime = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory);
 #endif
             _spotifyClientId = _connectionSettings.SpotifyClientId;
-            var tokenCacheUnreadable = false;
-            try
-            {
-                _spotifyToken = await _spotifyTokenStore.LoadAsync(cancellationToken, _spotifyClientId);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception)
-            {
-                _spotifyToken = null;
-                tokenCacheUnreadable = true;
-            }
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (RootFrame.Content is MainPage currentPage)
-                {
-                    if (tokenCacheUnreadable)
-                        currentPage.SetSpotifyFailure("The saved Spotify sign-in could not be read. Connect to Spotify again.");
-                    else if (_spotifyToken is not null)
-                        currentPage.SetSpotifyTokenRestored();
-                    else
-                        currentPage.SetSpotifyConnectEnabled(true);
-                }
-            });
+            await RestoreSavedSpotifySignInAsync(cancellationToken);
             await StopNativeDecisionPumpAsync();
             cancellationToken.ThrowIfCancellationRequested();
             var pipeSession = app.BeginWorkerPipeSession();
@@ -385,12 +369,31 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task RestoreSavedSpotifySignInAsync(CancellationToken cancellationToken)
+    {
+        var cacheUnreadable = false;
+        try
+        {
+            _spotifyToken = await _spotifyTokenStore.LoadAsync(cancellationToken, _spotifyClientId);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            _spotifyToken = null;
+            cacheUnreadable = true;
+        }
+        if (_isClosing || RootFrame.Content is not MainPage page) return;
+        if (cacheUnreadable)
+            page.SetSpotifyFailure("The saved Spotify sign-in could not be read. Connect to Spotify again.");
+        else if (_spotifyToken is not null)
+            page.SetSpotifyTokenRestored();
+        else
+            page.SetSpotifyConnectEnabled(true);
+    }
+
     private async Task<SpotifyOAuthToken> AuthorizeSpotifyAsync(CancellationToken cancellationToken)
     {
         string[] scopes = ["playlist-read-private", "playlist-read-collaborative", "user-library-read"];
-#if DEBUG
-        if (_playlistSmokeActive) return ApproveSyntheticSpotify(scopes);
-#endif
         if (string.IsNullOrWhiteSpace(_spotifyClientId))
             throw new InvalidOperationException("Spotify's saved app settings are not ready yet. Wait for the engine startup check to finish.");
 
@@ -398,14 +401,28 @@ public sealed partial class MainWindow : Window
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var request = SpotifyPkceRequest.Create(_spotifyClientId, callback.RedirectUri, scopes);
         var authorizationCode = callback.WaitForCodeAsync(request.State, lifetime.Token);
-        if (!await Launcher.LaunchUriAsync(request.AuthorizationUri))
+        try
+        {
+            if (!await LaunchSpotifyApprovalAsync(request.AuthorizationUri, lifetime.Token))
+                throw new InvalidOperationException("Windows could not open Spotify's sign-in page in your browser.");
+            var code = await authorizationCode;
+            return await _spotifyTokenClient.ExchangeCodeAsync(request, code, cancellationToken);
+        }
+        finally
         {
             lifetime.Cancel();
-            try { await authorizationCode; } catch (OperationCanceledException) { }
-            throw new InvalidOperationException("Windows could not open Spotify's sign-in page in your browser.");
+            try { await authorizationCode; }
+            catch (Exception) { } // Preserve the exception from launching or authorising.
         }
-        var code = await authorizationCode;
-        return await _spotifyTokenClient.ExchangeCodeAsync(request, code, cancellationToken);
+    }
+
+    private Task<bool> LaunchSpotifyApprovalAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+#if DEBUG
+        if (_playlistSmoke is not null) return _playlistSmoke.OpenApprovalAsync(uri, cancellationToken);
+#endif
+        return Launcher.LaunchUriAsync(uri).AsTask(cancellationToken);
     }
 
     private void OnPlaylistSelectionRequested(object? sender, SpotifyPlaylist playlist)
