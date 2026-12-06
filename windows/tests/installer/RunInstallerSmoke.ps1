@@ -177,10 +177,23 @@ try {
 
     if ($TestInstalledFirstRun) {
         Set-Content -LiteralPath (Join-Path $localFixtureDirectory 'fixture-data.txt') -Value 'installed synthetic only'
+        Invoke-InstalledFirstRun
+        $initialSettings = Get-Content -LiteralPath $downloadSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $initialFolder = [IO.File]::ReadAllText((Join-Path $localFixtureDirectory 'fixture-default-folder.txt'))
+        if ([string]::IsNullOrEmpty($initialFolder)) {
+            if ([Environment]::GetFolderPath([Environment+SpecialFolder]::MyMusic, [Environment+SpecialFolderOption]::DoNotVerify)) {
+                throw 'The installed app did not pass the resolved Music folder to the worker.'
+            }
+            $initialFolder = Join-Path $localFixtureDirectory 'Music'
+        }
+        if ($initialSettings.parentFolder -ne $initialFolder) {
+            throw 'The installed app did not persist the default Music folder.'
+        }
+        Write-Output 'PASS: an empty data folder picked and persisted the Windows Music default.'
+
         $settings = @{ version = 1; parentFolder = (Split-Path -Parent $musicFixtureDirectory); parallelDownloads = 7 }
         [IO.File]::WriteAllText($downloadSettingsPath, ($settings | ConvertTo-Json -Compress))
         $downloadSettingsHash = (Get-FileHash -LiteralPath $downloadSettingsPath).Hash
-        Invoke-InstalledFirstRun
         $connectionHash = (Get-FileHash -LiteralPath $connectionFixturePath).Hash
     }
 

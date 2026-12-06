@@ -131,7 +131,7 @@ function Get-ReadyWorker {
             $process.Dispose()
             throw 'The offline installed worker opened a TCP connection.'
         }
-        $savedDownloadSettings = Get-Content -LiteralPath (Join-Path $root 'download-settings.json') -Raw | ConvertFrom-Json
+        $savedDownloadSettings = Get-Content -LiteralPath (Join-Path $root 'download-settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         Wait-Status 'DownloadParentFolder' $savedDownloadSettings.parentFolder
     }
     return $process

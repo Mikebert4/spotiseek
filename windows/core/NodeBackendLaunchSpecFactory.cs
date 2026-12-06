@@ -16,7 +16,8 @@ public static class NodeBackendLaunchSpecFactory
         IReadOnlyDictionary<string, string?> hostEnvironment,
         SpotifyWorkerPipeSession pipeSession,
         string dataDirectory,
-        bool nativeSearchDecisions = false)
+        bool nativeSearchDecisions = false,
+        string? defaultDownloadFolder = null)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(hostEnvironment);
@@ -47,6 +48,12 @@ public static class NodeBackendLaunchSpecFactory
         environment["SPOTIFYSEEK_SUPERVISED"] = "1";
         environment["SPOTIFYSEEK_DATA_ROOT"] = Path.GetFullPath(dataDirectory);
         if (nativeSearchDecisions) environment["SPOTIFYSEEK_SEARCH_DECISIONS"] = "native";
+        if (defaultDownloadFolder is not null)
+        {
+            if (!Path.IsPathFullyQualified(defaultDownloadFolder))
+                throw new ArgumentException("The default download folder must be an absolute path.", nameof(defaultDownloadFolder));
+            environment["SPOTIFYSEEK_DEFAULT_DOWNLOAD_FOLDER"] = Path.GetFullPath(defaultDownloadFolder);
+        }
         pipeSession.ConfigureChild(environment, secretValues);
 
         return new WorkerProcessSpec

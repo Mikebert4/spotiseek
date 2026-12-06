@@ -16,7 +16,7 @@ try {
     SPOTIFYSEEK_DATA_ROOT: path.join(profile, 'state')
   };
   for (const name of ['SPOTIFY_CLIENT_ID', 'SPOTIFY_CLIENT_SECRET', 'SLSK_USER', 'SLSK_PW',
-    'SPOTIFYSEEK_SUPERVISED', 'SPOTIFYSEEK_SEARCH_DECISIONS', 'NODE_OPTIONS']) delete env[name];
+    'SPOTIFYSEEK_SUPERVISED', 'SPOTIFYSEEK_SEARCH_DECISIONS', 'SPOTIFYSEEK_DEFAULT_DOWNLOAD_FOLDER', 'NODE_OPTIONS']) delete env[name];
   const result = spawnSync(process.execPath,
     ['--test', '--test-concurrency=1', ...process.argv.slice(2), 'test/*.test.cjs'],
     { cwd: path.resolve(__dirname, '..'), env, stdio: 'inherit' });

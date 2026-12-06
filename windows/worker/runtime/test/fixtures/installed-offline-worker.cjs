@@ -15,6 +15,7 @@ if (!root || !path.isAbsolute(root) || path.resolve(os.homedir()) !== root ||
 
 fs.writeFileSync(path.join(root, 'fixture-worker-settings.txt'),
   workerData.username === 'fixture-updated' ? 'updated' : 'original');
+fs.writeFileSync(path.join(root, 'fixture-default-folder.txt'), process.env.SPOTIFYSEEK_DEFAULT_DOWNLOAD_FOLDER ?? '');
 fs.writeFileSync(path.join(root, 'fixture-worker.pid'), String(process.pid));
 parentPort.on('message', () => { throw new Error('Unexpected Soulseek request during installed first-run smoke.'); });
 parentPort.postMessage({ type: 'ready' });

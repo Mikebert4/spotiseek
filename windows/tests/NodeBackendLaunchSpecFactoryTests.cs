@@ -21,8 +21,9 @@ public sealed class NodeBackendLaunchSpecFactoryTests
                 {
                     ["SystemRoot"] = "C:\\Windows", ["PATH"] = "C:\\Windows\\System32",
                     ["UNRELATED_SECRET"] = "must-not-be-inherited",
-                    ["SPOTIFY_CLIENT_ID"] = "ignored-host-client-id", ["SPOTIFY_CLIENT_SECRET"] = "ignored-host-secret"
-                }, pipe, root);
+                    ["SPOTIFY_CLIENT_ID"] = "ignored-host-client-id", ["SPOTIFY_CLIENT_SECRET"] = "ignored-host-secret",
+                    ["SPOTIFYSEEK_DEFAULT_DOWNLOAD_FOLDER"] = Path.Combine(root, "untrusted host value")
+                }, pipe, root, defaultDownloadFolder: Path.Combine(root, "Redirected Music"));
 
             Assert.AreEqual(Path.GetFullPath(root), spec.WorkingDirectory);
             CollectionAssert.AreEqual(new[] { "index.js" }, spec.Arguments.ToArray());
@@ -30,6 +31,7 @@ public sealed class NodeBackendLaunchSpecFactoryTests
             Assert.AreEqual("1", spec.Environment["SPOTIFYSEEK_SUPERVISED"]);
             Assert.AreEqual(pipe.Name, spec.Environment[SpotifyWorkerPipeSession.NameVariable]);
             Assert.AreEqual(Path.GetFullPath(root), spec.Environment["SPOTIFYSEEK_DATA_ROOT"]);
+            Assert.AreEqual(Path.Combine(root, "Redirected Music"), spec.Environment["SPOTIFYSEEK_DEFAULT_DOWNLOAD_FOLDER"]);
             var pipeKey = spec.Environment[SpotifyWorkerPipeSession.KeyVariable]!;
             Assert.IsTrue(spec.SensitiveValues.Contains(pipeKey));
             Assert.IsFalse(spec.Arguments.Any(argument => argument.Contains(pipeKey, StringComparison.Ordinal)));

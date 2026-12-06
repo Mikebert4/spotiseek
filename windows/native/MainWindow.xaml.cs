@@ -226,8 +226,12 @@ public sealed partial class MainWindow : Window
                 await StartConnectionSetupFixtureAsync(runtime.NodeExecutable, fixtureDirectory, credentials, pipeSession, cancellationToken);
             else
 #endif
+            {
+                var musicFolder = Environment.GetFolderPath(Environment.SpecialFolder.MyMusic, Environment.SpecialFolderOption.DoNotVerify);
                 await _backendStartupCoordinator.StartWithCredentialsAsync(runtime.NodeExecutable, runtime.WorkerDirectory,
-                    credentials, pipeSession, _dataPaths.Root, cancellationToken, app.UseNativeMatchDecisions);
+                    credentials, pipeSession, _dataPaths.Root, cancellationToken, app.UseNativeMatchDecisions,
+                    defaultDownloadFolder: string.IsNullOrEmpty(musicFolder) ? null : musicFolder);
+            }
             if (app.UseNativeMatchDecisions)
                 await StartNativeDecisionPumpAsync(app.WorkerHttpClient, cancellationToken);
         }
