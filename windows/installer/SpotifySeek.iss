@@ -1,4 +1,11 @@
-#define AppVersion "0.1.0"
+#if defined(InstallerSmokeUpgrade) && (!defined(InstallerSmokeTest) || defined(InstallerSmokeBadRuntime))
+  #error An upgrade fixture must use the isolated installer identity and valid downloads.
+#endif
+#ifdef InstallerSmokeUpgrade
+  #define AppVersion "0.1.1"
+#else
+  #define AppVersion "0.1.0"
+#endif
 #define AppPublisher "Mikebert4"
 #define AppExeName "SpotifySeek.Native.exe"
 
@@ -14,6 +21,8 @@
   #define AppIdLine "AppId={{CC02D26A-D7F4-4C3A-8A1D-56B902CFD562}"
   #ifdef InstallerSmokeBadRuntime
     #define OutputBaseName "SpotifySeek-Installer-Reject-" + InstallerSmokeBadRuntime + "-x64"
+  #elif defined(InstallerSmokeUpgrade)
+    #define OutputBaseName "SpotifySeek-Installer-Smoke-Upgrade-x64"
   #else
     #define OutputBaseName "SpotifySeek-Installer-Smoke-x64"
   #endif
@@ -72,7 +81,7 @@ VersionInfoCompany={#AppPublisher}
 VersionInfoDescription=SpotifySeek native Windows application
 VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
-VersionInfoVersion=0.1.0.0
+VersionInfoVersion={#AppVersion}.0
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes

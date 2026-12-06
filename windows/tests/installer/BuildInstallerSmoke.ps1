@@ -1,6 +1,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Normal')]
 param(
     [Parameter(ParameterSetName = 'Normal')][switch]$WithNodeRuntime,
+    [Parameter(ParameterSetName = 'Normal')][switch]$Upgrade,
     [Parameter(Mandatory, ParameterSetName = 'Reject')][ValidateSet('DotNet', 'WindowsApp', 'VCRedist', 'Node')][string]$RejectPrerequisite
 )
 
@@ -21,11 +22,14 @@ if ($RejectPrerequisite) { $prerequisiteOptions.RejectPrerequisite = $RejectPrer
 $prerequisiteArgs = & (Join-Path $windowsRoot 'installer\Get-InstallerPrerequisiteArguments.ps1') @prerequisiteOptions
 $compilerArgs = @($installerScript, '/DInstallerSmokeTest') + $prerequisiteArgs
 if ($WithNodeRuntime) { $compilerArgs += '/DInstallerSmokeWithNode' }
+if ($Upgrade) { $compilerArgs += '/DInstallerSmokeUpgrade' }
 if ($RejectPrerequisite) { $compilerArgs += "/DInstallerSmokeBadRuntime=$RejectPrerequisite" }
 & $compiler @compilerArgs
 if ($LASTEXITCODE -ne 0) { throw "Smoke installer compilation failed with exit code $LASTEXITCODE." }
 
-$outputName = if ($RejectPrerequisite) { "SpotifySeek-Installer-Reject-$RejectPrerequisite-x64.exe" } else { 'SpotifySeek-Installer-Smoke-x64.exe' }
+$outputName = if ($RejectPrerequisite) { "SpotifySeek-Installer-Reject-$RejectPrerequisite-x64.exe" }
+elseif ($Upgrade) { 'SpotifySeek-Installer-Smoke-Upgrade-x64.exe' }
+else { 'SpotifySeek-Installer-Smoke-x64.exe' }
 $smokeInstaller = Join-Path $outputDirectory $outputName
 if (-not (Test-Path -LiteralPath $smokeInstaller -PathType Leaf)) { throw 'The smoke installer was not produced.' }
 [pscustomobject]@{ Path = $smokeInstaller; Bytes = (Get-Item -LiteralPath $smokeInstaller).Length; ProductName = 'SpotifySeek Installer Smoke' }

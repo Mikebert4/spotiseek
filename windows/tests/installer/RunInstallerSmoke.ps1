@@ -3,16 +3,27 @@ param(
     [Parameter(Mandatory)][string]$SetupPath,
     [string]$ProductName = 'SpotifySeek Installer Smoke',
     [switch]$ExpectPrivateNode,
+    [switch]$TestInstalledFirstRun,
+    [string]$UpgradeSetupPath,
     [string]$RejectedSetupPath
 )
 
 $ErrorActionPreference = 'Stop'
+if ($TestInstalledFirstRun -and (-not $ExpectPrivateNode -or -not $UpgradeSetupPath)) {
+    throw 'Installed first-run smoke requires private Node and a separate upgrade installer.'
+}
 $setup = (Resolve-Path -LiteralPath $SetupPath).Path
 $rejectedSetup = if ($RejectedSetupPath) { (Resolve-Path -LiteralPath $RejectedSetupPath).Path }
-foreach ($candidate in @($setup, $rejectedSetup)) {
+$upgradeSetup = if ($UpgradeSetupPath) { (Resolve-Path -LiteralPath $UpgradeSetupPath).Path } else { $setup }
+foreach ($candidate in @($setup, $rejectedSetup, $upgradeSetup)) {
     if ($candidate -and ([string](Get-Item -LiteralPath $candidate).VersionInfo.ProductName).TrimEnd() -ne 'SpotifySeek Installer Smoke') {
         throw 'The smoke test requires an installer compiled with the isolated smoke identity.'
     }
+}
+$version = [version](Get-Item -LiteralPath $setup).VersionInfo.ProductVersion.Trim()
+$upgradeVersion = [version](Get-Item -LiteralPath $upgradeSetup).VersionInfo.ProductVersion.Trim()
+if ($UpgradeSetupPath -and $upgradeVersion -le $version) {
+    throw 'The upgrade installer must have a higher version than the initial installer.'
 }
 $windowsRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $artifactRoot = [IO.Path]::GetFullPath((Join-Path $windowsRoot 'artifacts\installer-smoke'))
@@ -28,6 +39,9 @@ $musicFixtureDirectory = Join-Path $runRoot 'music\Fixture Playlist'
 $installAttempted = $false
 $uninstallSucceeded = $false
 $dataFixturePath = Join-Path $localFixtureDirectory 'synthetic-history.json'
+$connectionFixturePath = Join-Path $localFixtureDirectory 'native-connection.dat'
+$downloadSettingsPath = Join-Path $localFixtureDirectory 'download-settings.json'
+$installedExe = Join-Path $installDirectory 'SpotifySeek.Native.exe'
 $musicFixturePath = Join-Path $musicFixtureDirectory 'synthetic-track.mp3'
 
 function Get-SpotifySeekEntries {
@@ -71,6 +85,7 @@ function Test-RuntimeRejected {
 function Get-InstalledFingerprint {
     $files = @(Get-ChildItem -LiteralPath $installDirectory -Recurse -File | Select-Object -ExpandProperty FullName)
     $files += $startMenuLink, $desktopLink, $dataFixturePath, $musicFixturePath
+    if ($TestInstalledFirstRun) { $files += $connectionFixturePath, $downloadSettingsPath }
     foreach ($file in ($files | Sort-Object)) {
         '{0} {1} {2}' -f (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash,
             (Get-Item -LiteralPath $file).LastWriteTimeUtc.Ticks, $file
@@ -78,6 +93,27 @@ function Get-InstalledFingerprint {
     Get-SpotifySeekEntries | ForEach-Object {
         $_.Properties | Select-Object DisplayName, DisplayVersion, DisplayIcon, InstallLocation, UninstallString |
             ConvertTo-Json -Compress
+    }
+}
+
+function Invoke-InstalledFirstRun {
+    param([switch]$VerifySavedSettings)
+    $workerPath = Assert-InSmokeRoot (Join-Path $installDirectory 'worker/runtime/soulseek-worker.js')
+    $publishedWorker = Join-Path $windowsRoot 'native/bin/Release/net11.0-windows10.0.26100.0/win-x64/publish/worker/runtime/soulseek-worker.js'
+    $fixture = Join-Path $windowsRoot 'worker/runtime/test/fixtures/installed-offline-worker.cjs'
+    if ((Get-FileHash -LiteralPath $workerPath).Hash -ne (Get-FileHash -LiteralPath $publishedWorker).Hash) {
+        throw 'The installed Soulseek worker does not match the published file.'
+    }
+    $original = [IO.File]::ReadAllBytes($workerPath)
+    $timestamp = (Get-Item -LiteralPath $workerPath).LastWriteTimeUtc
+    try {
+        Copy-Item -LiteralPath $fixture -Destination $workerPath -Force
+        & (Join-Path $PSScriptRoot '../ui/NativeConnectionSetupSmoke.ps1') -ExecutablePath $installedExe `
+            -InstalledDataDirectory $localFixtureDirectory -VerifySavedSettings:$VerifySavedSettings
+    }
+    finally {
+        [IO.File]::WriteAllBytes($workerPath, $original)
+        [IO.File]::SetLastWriteTimeUtc($workerPath, $timestamp)
     }
 }
 
@@ -113,11 +149,14 @@ try {
         }
     }
     Invoke-Setup -AdditionalArguments @() -LogName 'install-default-tasks.log'
-    if (-not (Test-Path -LiteralPath (Join-Path $installDirectory 'SpotifySeek.Native.exe'))) { throw 'The app executable was not installed.' }
+    if (-not (Test-Path -LiteralPath $installedExe)) { throw 'The app executable was not installed.' }
     if (-not (Test-Path -LiteralPath $startMenuLink)) { throw 'The Start Menu shortcut was not installed.' }
     if (Test-Path -LiteralPath $desktopLink) { throw 'The optional desktop shortcut was created even though its task was unchecked.' }
     $entries = @(Get-SpotifySeekEntries)
     if ($entries.Count -ne 1) { throw "Expected one Add/Remove Programs entry; found $($entries.Count)." }
+    if ([version]$entries[0].Properties.DisplayVersion -ne $version) {
+        throw 'The Add/Remove Programs entry did not register the initial installer version.'
+    }
     $registeredInstallDirectory = [IO.Path]::GetFullPath([string]$entries[0].Properties.InstallLocation).TrimEnd('\')
     $expectedInstallDirectory = [IO.Path]::GetFullPath($installDirectory).TrimEnd('\')
     if (-not $registeredInstallDirectory.Equals($expectedInstallDirectory, [StringComparison]::OrdinalIgnoreCase)) {
@@ -136,15 +175,38 @@ try {
         $nodeWriteTime = (Get-Item -LiteralPath $node).LastWriteTimeUtc
     }
 
-    Invoke-Setup -AdditionalArguments @('/TASKS=desktopicon') -LogName 'upgrade-with-desktop-shortcut.log'
+    if ($TestInstalledFirstRun) {
+        Set-Content -LiteralPath (Join-Path $localFixtureDirectory 'fixture-data.txt') -Value 'installed synthetic only'
+        $settings = @{ version = 1; parentFolder = (Split-Path -Parent $musicFixtureDirectory); parallelDownloads = 7 }
+        [IO.File]::WriteAllText($downloadSettingsPath, ($settings | ConvertTo-Json -Compress))
+        $downloadSettingsHash = (Get-FileHash -LiteralPath $downloadSettingsPath).Hash
+        Invoke-InstalledFirstRun
+        $connectionHash = (Get-FileHash -LiteralPath $connectionFixturePath).Hash
+    }
+
+    [IO.File]::SetLastWriteTimeUtc($installedExe, [DateTime]::UtcNow.AddDays(-4))
+    $previousAppWriteTime = (Get-Item -LiteralPath $installedExe).LastWriteTimeUtc
+    Invoke-Setup -Installer $upgradeSetup -AdditionalArguments @('/TASKS=desktopicon') -LogName 'upgrade-with-desktop-shortcut.log'
+    if ($UpgradeSetupPath -and (Get-Item -LiteralPath $installedExe).LastWriteTimeUtc -eq $previousAppWriteTime) {
+        throw 'The higher-version installer did not replace the application executable.'
+    }
+    if ($TestInstalledFirstRun) {
+        if ((Get-FileHash -LiteralPath $connectionFixturePath).Hash -ne $connectionHash -or
+            (Get-FileHash -LiteralPath $downloadSettingsPath).Hash -ne $downloadSettingsHash) {
+            throw 'Upgrading changed the saved connection or download settings.'
+        }
+        Invoke-InstalledFirstRun -VerifySavedSettings
+    }
     if (-not (Test-Path -LiteralPath $desktopLink)) { throw 'The optional desktop shortcut task did not create the desktop icon.' }
     $entries = @(Get-SpotifySeekEntries)
     if ($entries.Count -ne 1) { throw "An in-place upgrade created duplicate Add/Remove Programs entries ($($entries.Count))." }
+    if ([version]$entries[0].Properties.DisplayVersion -ne $upgradeVersion) {
+        throw 'The Add/Remove Programs entry did not register the expected installer version.'
+    }
     if ($ExpectPrivateNode -and (Get-Item -LiteralPath $node).LastWriteTimeUtc -ne $nodeWriteTime) {
         throw 'The in-place upgrade did not reuse the installed Node runtime.'
     }
     if ($rejectedSetup) {
-        $installedExe = Join-Path $installDirectory 'SpotifySeek.Native.exe'
         [IO.File]::SetLastWriteTimeUtc($installedExe, [DateTime]::UtcNow.AddDays(-10))
         $before = @(Get-InstalledFingerprint)
         Test-RuntimeRejected -LogName 'upgrade-checksum-rejection.log'
@@ -160,7 +222,7 @@ try {
     }
     if ($ExpectPrivateNode) {
         [IO.File]::WriteAllText($readyMarker, '24.0.0')
-        Invoke-Setup -AdditionalArguments @('/TASKS=desktopicon') -LogName 'upgrade-refresh-private-node.log'
+        Invoke-Setup -Installer $upgradeSetup -AdditionalArguments @('/TASKS=desktopicon') -LogName 'upgrade-refresh-private-node.log'
         if ((Get-Content -LiteralPath $readyMarker -Raw) -ne '24.23.0' -or
             (Get-Item -LiteralPath $node).LastWriteTimeUtc -eq $nodeWriteTime) {
             throw 'Setup did not replace the installed executable and refresh the older runtime marker.'
@@ -179,7 +241,16 @@ try {
     if ((Get-FileHash -LiteralPath $dataFixturePath -Algorithm SHA256).Hash -ne $dataFixtureHash) { throw 'The synthetic persistent-state fixture changed during install or uninstall.' }
     if ((Get-FileHash -LiteralPath $musicFixturePath -Algorithm SHA256).Hash -ne $musicFixtureHash) { throw 'The synthetic music fixture changed during install or uninstall.' }
 
-    Write-Output 'PASS: per-user install, Start Menu, optional desktop shortcut, in-place upgrade, Add/Remove Programs cleanup and preserved state/music fixtures.'
+    if ($TestInstalledFirstRun) {
+        if ((Get-FileHash -LiteralPath $connectionFixturePath).Hash -ne $connectionHash -or
+            (Get-FileHash -LiteralPath $downloadSettingsPath).Hash -ne $downloadSettingsHash) {
+            throw 'Uninstall changed the saved connection or download settings.'
+        }
+        Write-Output 'PASS: upgrade and uninstall preserved the encrypted connection settings and saved download options byte for byte.'
+    }
+
+    $upgradeResult = if ($UpgradeSetupPath) { "upgrade from $version to $upgradeVersion" } else { 'in-place reinstall' }
+    Write-Output "PASS: per-user install, Start Menu, optional desktop shortcut, $upgradeResult, Add/Remove Programs cleanup and preserved state/music fixtures."
     if ($ExpectPrivateNode) { Write-Output 'PASS: setup downloaded the pinned x64 Node runtime, reused a current runtime, replaced one marked older, and removed it on uninstall.' }
 }
 finally {

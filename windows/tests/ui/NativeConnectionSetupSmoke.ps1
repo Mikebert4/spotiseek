@@ -1,18 +1,35 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Debug')]
 param(
     [Parameter(Mandatory)][string]$ExecutablePath,
-    [string]$WorkerRuntime,
-    [switch]$PromptOnly
+    [Parameter(Mandatory, ParameterSetName = 'Debug')][string]$WorkerRuntime,
+    [Parameter(Mandatory, ParameterSetName = 'Prompt')][switch]$PromptOnly,
+    [Parameter(Mandatory, ParameterSetName = 'Installed')][string]$InstalledDataDirectory,
+    [Parameter(ParameterSetName = 'Installed')][switch]$VerifySavedSettings
 )
 
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $ExecutablePath).Path
-if (-not $PromptOnly) {
-    if (-not $WorkerRuntime) { throw 'Full first-run smoke requires a synthetic worker runtime.' }
-    $runtime = (Resolve-Path -LiteralPath $WorkerRuntime).Path
-}
+$installed = $PSCmdlet.ParameterSetName -eq 'Installed'
+if ($WorkerRuntime) { $runtime = (Resolve-Path -LiteralPath $WorkerRuntime).Path }
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
-$root = [IO.Path]::GetFullPath((Join-Path $temp ('spotifyseek-setup-smoke-' + [Guid]::NewGuid().ToString('N'))))
+$root = if ($installed) {
+    (Resolve-Path -LiteralPath $InstalledDataDirectory).Path
+} else {
+    [IO.Path]::GetFullPath((Join-Path $temp ('spotifyseek-setup-smoke-' + [Guid]::NewGuid().ToString('N'))))
+}
+if ($installed) {
+    $installRoot = Split-Path -Parent $exe
+    $installedNode = Join-Path $installRoot 'runtime/node/node.exe'
+    $offlineWorker = Join-Path $PSScriptRoot '../../worker/runtime/test/fixtures/installed-offline-worker.cjs'
+    $installedWorker = Join-Path $installRoot 'worker/runtime/soulseek-worker.js'
+    if ((Get-Content -LiteralPath (Join-Path $root 'fixture-data.txt') -Raw).Trim() -ne 'installed synthetic only' -or
+        -not (Test-Path -LiteralPath $installedNode -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $offlineWorker).Hash -ne (Get-FileHash -LiteralPath $installedWorker).Hash -or
+        (Test-Path -LiteralPath (Join-Path $root 'spotify-token.dat')) -or
+        (Test-Path -LiteralPath (Join-Path $root 'settings.xml'))) {
+        throw 'Installed first-run smoke requires isolated synthetic data and the offline worker fixture.'
+    }
+}
 $settings = Join-Path $root 'native-connection.dat'
 $pidPath = Join-Path $root 'fixture-worker.pid'
 $settingsSeenByWorker = Join-Path $root 'fixture-worker-settings.txt'
@@ -36,9 +53,19 @@ function Wait-Condition {
 }
 
 function Start-SetupWindow {
-    $arguments = @(('"--data-directory={0}"' -f $root))
-    if (-not $PromptOnly) { $arguments += @('--smoke-test-connection-setup', ('"--fixture-worker={0}"' -f $runtime)) }
-    Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path -Parent $exe) -PassThru
+    $start = [Diagnostics.ProcessStartInfo]::new($exe)
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = Split-Path -Parent $exe
+    $start.Arguments = '"--data-directory={0}"' -f $root
+    if ($WorkerRuntime) { $start.Arguments += ' --smoke-test-connection-setup "--fixture-worker={0}"' -f $runtime }
+    $start.EnvironmentVariables['USERPROFILE'] = $root
+    $start.EnvironmentVariables['HOME'] = $root
+    if ($installed) {
+        foreach ($name in 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP') {
+            $start.EnvironmentVariables[$name] = $root
+        }
+    }
+    [Diagnostics.Process]::Start($start)
 }
 
 function Find-Element {
@@ -84,17 +111,56 @@ function Wait-Status {
     } "The first-run window did not report '$Name'." | Out-Null
 }
 
+function Get-ReadyWorker {
+    param([string]$ExpectedAccount)
+    Wait-Status 'WorkerStateStatus' 'Download engine: ready'
+    Wait-Condition { Test-Path -LiteralPath $pidPath -PathType Leaf } 'The smoke worker did not write its process ID.' | Out-Null
+    if (-not (Test-Path -LiteralPath $settings) -or (Get-Content -LiteralPath $settingsSeenByWorker) -ne $ExpectedAccount) {
+        throw 'The worker did not use the saved synthetic credentials.'
+    }
+    $process = Get-Process -Id ([int](Get-Content -LiteralPath $pidPath))
+    $null = $process.Handle
+    if ($installed) {
+        $child = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($process.Id)"
+        if ($child.ParentProcessId -ne $app.Id -or
+            -not [string]::Equals($process.MainModule.FileName, $installedNode, [StringComparison]::OrdinalIgnoreCase)) {
+            $process.Dispose()
+            throw 'The installed app did not launch its own Node runtime.'
+        }
+        if (Get-NetTCPConnection -OwningProcess $process.Id -ErrorAction SilentlyContinue) {
+            $process.Dispose()
+            throw 'The offline installed worker opened a TCP connection.'
+        }
+        $savedDownloadSettings = Get-Content -LiteralPath (Join-Path $root 'download-settings.json') -Raw | ConvertFrom-Json
+        Wait-Status 'DownloadParentFolder' $savedDownloadSettings.parentFolder
+    }
+    return $process
+}
+
 function Stop-SetupWindow {
     if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or -not $worker.WaitForExit(3000)) {
         throw 'Closing the native window did not stop the synthetic worker.'
     }
-    if ((Get-Content -LiteralPath $shutdown) -ne 'no job') { throw 'Expected clean shutdown of the idle synthetic worker.' }
+    if ($installed) {
+        if ($worker.ExitCode -ne 0 -or $app.ExitCode -ne 0) { throw 'The installed app or private Node worker exited unsuccessfully.' }
+    } elseif ((Get-Content -LiteralPath $shutdown) -ne 'no job') {
+        throw 'Expected clean shutdown of the idle synthetic worker.'
+    }
 }
 
 try {
-    New-Item -ItemType Directory -Path $root | Out-Null
-    Set-Content -LiteralPath (Join-Path $root 'fixture-data.txt') -Value 'synthetic only'
+    if (-not $installed) {
+        New-Item -ItemType Directory -Path $root | Out-Null
+        Set-Content -LiteralPath (Join-Path $root 'fixture-data.txt') -Value 'synthetic only'
+    }
     $app = Start-SetupWindow
+    if ($VerifySavedSettings) {
+        $worker = Get-ReadyWorker 'updated'
+        Stop-SetupWindow
+        Remove-Item -LiteralPath $pidPath
+        'PASS: upgraded app loaded the saved settings, launched its private Node and closed cleanly.'
+        return
+    }
     Wait-Status 'WorkerStateStatus' 'Download engine: needs setup'
     Invoke-Button -Id 'ConnectionSettingsButton'
     Invoke-Button -Name 'Save and start'
@@ -125,11 +191,7 @@ try {
         [System.Windows.Forms.SendKeys]::SendWait('fixture-password')
     }
     Invoke-Button -Name 'Save and start'
-    Wait-Status 'WorkerStateStatus' 'Download engine: ready'
-    if (-not (Test-Path -LiteralPath $settings) -or (Get-Content -LiteralPath $settingsSeenByWorker) -ne 'original') {
-        throw 'First-run startup did not use the saved fixture credentials.'
-    }
-    $worker = Get-Process -Id ([int](Get-Content -LiteralPath $pidPath))
+    $worker = Get-ReadyWorker 'original'
 
     Invoke-Button -Id 'ConnectionSettingsButton'
     Set-Field 'ConnectionSoulseekUser' 'fixture-updated'
@@ -144,20 +206,21 @@ try {
         throw 'Editing credentials restarted the live worker.'
     }
     Stop-SetupWindow
-    Remove-Item -LiteralPath $pidPath, $shutdown
+    Remove-Item -LiteralPath $pidPath
+    if (-not $installed) { Remove-Item -LiteralPath $shutdown }
     $worker.Dispose()
     $worker = $null
     $app.Dispose()
     $app = $null
 
     $app = Start-SetupWindow
-    Wait-Status 'WorkerStateStatus' 'Download engine: ready'
-    $worker = Get-Process -Id ([int](Get-Content -LiteralPath $pidPath))
-    if ((Get-Content -LiteralPath $settingsSeenByWorker) -ne 'updated') {
-        throw 'The next launch did not use the updated username and saved password.'
-    }
+    $worker = Get-ReadyWorker 'updated'
     Stop-SetupWindow
     Remove-Item -LiteralPath $pidPath
+    if ($installed) {
+        'PASS: installed first-run setup and restart used the private Node runtime and preserved encrypted settings.'
+        return
+    }
     $app.Dispose()
     $app = $null
     Set-Content -LiteralPath $settings -Value 'synthetic corrupt data'
@@ -183,7 +246,7 @@ finally {
         $app.Dispose()
     }
     if ($worker) { $worker.Dispose() }
-    if ($root.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase) -and
+    if (-not $installed -and $root.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase) -and
         (Split-Path -Leaf $root).StartsWith('spotifyseek-setup-smoke-') -and (Test-Path -LiteralPath $root)) {
         Remove-Item -LiteralPath $root -Recurse -Force
     }
