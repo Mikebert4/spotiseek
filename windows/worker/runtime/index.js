@@ -2,7 +2,11 @@ const os = require("os");
 const path = require("path");
 const fs = require("fs");
 const { ServerStatus } = require("./server-status");
+const { readWorkerPipeSession } = require("./worker-pipe");
+const supervised = process.env.SPOTIFYSEEK_SUPERVISED === "1";
+const pipeSession = supervised ? readWorkerPipeSession(process.env) : null;
 const status = new ServerStatus();
+if (pipeSession) status.addSecret(process.env.SPOTIFYSEEK_PIPE_KEY);
 status.captureConsole();
 const Server = require("./server");
 const { attachShutdownControl } = require("./supervised-control");
@@ -15,5 +19,5 @@ try {
 }
 
 let server = new Server({ status });
-server.serveExpress();
-if (process.env.SPOTIFYSEEK_SUPERVISED === "1") attachShutdownControl(process.stdin, server);
+server.serveExpress(undefined, pipeSession);
+if (supervised) attachShutdownControl(process.stdin, server);

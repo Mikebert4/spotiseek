@@ -6,7 +6,7 @@ namespace SpotifySeek.Native.Tests;
 public sealed class NodeBackendLaunchSpecFactoryTests
 {
     [TestMethod]
-    public void CreatesSupervisedLoopbackLaunchWithOnlyAllowlistedEnvironmentAndNoSecretsInArguments()
+    public void CreatesPrivatePipeLaunchWithOnlyAllowlistedEnvironmentAndNoSecretsInArguments()
     {
         var root = Path.Combine(Path.GetTempPath(), $"SpotifySeek-backend-spec-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
@@ -14,19 +14,24 @@ public sealed class NodeBackendLaunchSpecFactoryTests
         try
         {
             var secrets = Credentials();
+            var pipe = new SpotifyWorkerPipeSession();
             var spec = NodeBackendLaunchSpecFactory.Create(
                 Path.Combine(root, "node.exe"), root, secrets,
                 new Dictionary<string, string?>
                 {
                     ["SystemRoot"] = "C:\\Windows", ["PATH"] = "C:\\Windows\\System32",
                     ["UNRELATED_SECRET"] = "must-not-be-inherited"
-                });
+                }, pipe);
 
             Assert.AreEqual(Path.GetFullPath(root), spec.WorkingDirectory);
             CollectionAssert.AreEqual(new[] { "index.js" }, spec.Arguments.ToArray());
             Assert.AreEqual(new Uri("http://127.0.0.1:8888/status"), spec.ReadinessUri);
             Assert.AreEqual("1", spec.Environment["SPOTIFYSEEK_SUPERVISED"]);
-            Assert.IsFalse(spec.Environment.ContainsKey("PORT"), "The existing backend owns its fixed port; do not advertise an unsupported override.");
+            Assert.AreEqual(pipe.Name, spec.Environment[SpotifyWorkerPipeSession.NameVariable]);
+            var pipeKey = spec.Environment[SpotifyWorkerPipeSession.KeyVariable]!;
+            Assert.IsTrue(spec.SensitiveValues.Contains(pipeKey));
+            Assert.IsFalse(spec.Arguments.Any(argument => argument.Contains(pipeKey, StringComparison.Ordinal)));
+            Assert.IsFalse(spec.Environment.ContainsKey("PORT"), "The supervised worker uses the named pipe.");
             Assert.IsFalse(spec.InheritEnvironment);
             Assert.IsFalse(spec.Environment.ContainsKey("UNRELATED_SECRET"));
             foreach (var secret in secrets.Values)
@@ -49,7 +54,7 @@ public sealed class NodeBackendLaunchSpecFactoryTests
             var credentials = Credentials().ToDictionary(pair => pair.Key, pair => pair.Value);
             credentials.Remove("SLSK_PW");
             Assert.ThrowsExactly<ArgumentException>(() => NodeBackendLaunchSpecFactory.Create(
-                Path.Combine(root, "node.exe"), root, credentials, new Dictionary<string, string?>()));
+                Path.Combine(root, "node.exe"), root, credentials, new Dictionary<string, string?>(), new SpotifyWorkerPipeSession()));
         }
         finally { Directory.Delete(root, recursive: true); }
     }

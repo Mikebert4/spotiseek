@@ -11,11 +11,14 @@ public sealed partial class App : Application
     public SpotifySeekDataPaths DataPaths { get; }
     public ICredentialReader CredentialReader { get; }
     public bool SmokeTestWithoutBackend { get; }
+    public HttpClient WorkerHttpClient { get; private set; }
 
     public App()
     {
         InitializeComponent();
-        WorkerSupervisor = new WorkerSupervisor(new ManagedWorkerProcessFactory(), new HttpWorkerReadinessProbe());
+        var pipeSession = new SpotifyWorkerPipeSession();
+        WorkerHttpClient = pipeSession.CreateClient();
+        WorkerSupervisor = new WorkerSupervisor(new ManagedWorkerProcessFactory(), new HttpWorkerReadinessProbe(clientProvider: () => WorkerHttpClient));
         CredentialReader = new PowerShellCredentialReader();
         BackendStartupCoordinator = new BackendStartupCoordinator(WorkerSupervisor, CredentialReader);
         DataPaths = SpotifySeekDataPaths.FromArguments(
@@ -23,6 +26,15 @@ public sealed partial class App : Application
             Environment.GetCommandLineArgs().Skip(1).ToArray());
         SmokeTestWithoutBackend = Environment.GetCommandLineArgs().Skip(1)
             .Any(argument => argument is "--smoke-test-no-backend" or "--smoke-test-reviews");
+    }
+
+    public SpotifyWorkerPipeSession BeginWorkerPipeSession()
+    {
+        var session = new SpotifyWorkerPipeSession();
+        var previous = WorkerHttpClient;
+        WorkerHttpClient = session.CreateClient();
+        previous.Dispose();
+        return session;
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)

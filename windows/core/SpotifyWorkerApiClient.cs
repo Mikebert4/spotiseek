@@ -84,11 +84,11 @@ public sealed record SpotifyWorkerJobSnapshot(
     int Processed,
     IReadOnlyList<SpotifyWorkerTrackStatus> Tracks);
 
-/// <summary>Calls the loopback Node worker that is supervised by the native application.</summary>
-public sealed class SpotifyWorkerApiClient(HttpClient? httpClient = null)
+/// <summary>Calls the worker over the transport supplied by the native application.</summary>
+public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
 {
     public static readonly Uri WorkerRoot = new("http://127.0.0.1:8888/");
-    private readonly HttpClient _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+    private readonly HttpClient _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
@@ -206,8 +206,7 @@ public sealed class SpotifyWorkerApiClient(HttpClient? httpClient = null)
     public async Task<SpotifyWorkerJobSnapshot?> GetJobAsync(string jobId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
-        using var response = await _httpClient.GetAsync(new Uri(WorkerRoot, "status"), cancellationToken).ConfigureAwait(false);
-        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        using var json = await ReadStatusAsync(cancellationToken).ConfigureAwait(false);
         if (!json.RootElement.TryGetProperty("jobs", out var jobs) || jobs.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("The download worker returned status without a job list.");
         foreach (var job in jobs.EnumerateArray())
@@ -219,8 +218,7 @@ public sealed class SpotifyWorkerApiClient(HttpClient? httpClient = null)
 
     public async Task<SpotifyWorkerOverview> GetOverviewAsync(CancellationToken cancellationToken = default)
     {
-        using var response = await _httpClient.GetAsync(new Uri(WorkerRoot, "status"), cancellationToken).ConfigureAwait(false);
-        using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
+        using var json = await ReadStatusAsync(cancellationToken).ConfigureAwait(false);
         var root = json.RootElement;
         var jobs = root.TryGetProperty("jobs", out var jobsNode) && jobsNode.ValueKind == JsonValueKind.Array
             ? jobsNode.EnumerateArray().Select(ReadJob).ToArray()
@@ -232,6 +230,14 @@ public sealed class SpotifyWorkerApiClient(HttpClient? httpClient = null)
             ? logNodes.EnumerateArray().Select(ReadActivity).ToArray()
             : [];
         return new(jobs, reviews, activity, ReadString(root, "startedAt"));
+    }
+
+    private async Task<JsonDocument> ReadStatusAsync(CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var response = await _httpClient.GetAsync(new Uri(WorkerRoot, "status"), timeout.Token).ConfigureAwait(false);
+        return await ReadResponseAsync(response, timeout.Token).ConfigureAwait(false);
     }
 
     public async Task<SpotifyWorkerJobSnapshot> ApproveReviewAsync(string reviewId, string candidateId, CancellationToken cancellationToken = default)

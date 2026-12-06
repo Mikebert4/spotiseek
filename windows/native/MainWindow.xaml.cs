@@ -24,7 +24,7 @@ public sealed partial class MainWindow : Window
     private readonly CancellationTokenSource _windowLifetime = new();
     private readonly SpotifyPkceTokenClient _spotifyTokenClient = new();
     private readonly SpotifyWebApiClient _spotifyWebApiClient = new();
-    private readonly SpotifyWorkerApiClient _spotifyWorkerApiClient;
+    private SpotifyWorkerApiClient _spotifyWorkerApiClient;
     private readonly SpotifyWorkerJobMonitor _spotifyWorkerJobMonitor = new();
     private readonly SpotifyOAuthTokenStore _spotifyTokenStore;
     private readonly SpotifyNativePreferencesStore _nativePreferencesStore;
@@ -63,11 +63,12 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
 
+        var app = (App)Application.Current;
 #if DEBUG
         _reviewSmokeActive = Environment.GetCommandLineArgs().Contains("--smoke-test-reviews", StringComparer.Ordinal);
-        _spotifyWorkerApiClient = _reviewSmokeActive ? CreateReviewSmokeClient() : new();
+        _spotifyWorkerApiClient = _reviewSmokeActive ? CreateReviewSmokeClient() : new(app.WorkerHttpClient);
 #else
-        _spotifyWorkerApiClient = new();
+        _spotifyWorkerApiClient = new(app.WorkerHttpClient);
 #endif
 
         ExtendsContentIntoTitleBar = true;
@@ -78,7 +79,6 @@ public sealed partial class MainWindow : Window
 
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
 
-        var app = (App)Application.Current;
         _workerSupervisor = app.WorkerSupervisor;
         _backendStartupCoordinator = app.BackendStartupCoordinator;
         _dataPaths = app.DataPaths;
@@ -174,8 +174,11 @@ public sealed partial class MainWindow : Window
                         currentPage.SetSpotifyConnectEnabled(true);
                 }
             });
+            cancellationToken.ThrowIfCancellationRequested();
+            var pipeSession = app.BeginWorkerPipeSession();
+            _spotifyWorkerApiClient = new SpotifyWorkerApiClient(app.WorkerHttpClient);
             await _backendStartupCoordinator.StartWithCredentialsAsync(runtime.NodeExecutable, runtime.WorkerDirectory,
-                credentials, cancellationToken);
+                credentials, pipeSession, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1004,6 +1007,7 @@ public sealed partial class MainWindow : Window
             if (_allowClose)
             {
                 _playlistCancellation?.Dispose();
+                ((App)Application.Current).WorkerHttpClient.Dispose();
                 _windowLifetime.Dispose();
             }
         }

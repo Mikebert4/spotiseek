@@ -20,7 +20,7 @@ public sealed class BackendStartupCoordinatorTests
         var settings = Path.Combine(root, "settings.xml");
         try
         {
-            await coordinator.StartAsync(Path.Combine(root, "node.exe"), root, settings);
+            await coordinator.StartAsync(Path.Combine(root, "node.exe"), root, settings, new SpotifyWorkerPipeSession());
 
             Assert.AreEqual(settings, credentialReader.LastPath);
             Assert.AreEqual(1, factory.StartCalls);
@@ -42,7 +42,7 @@ public sealed class BackendStartupCoordinatorTests
         var coordinator = new BackendStartupCoordinator(supervisor, new FailingCredentialReader());
 
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
-            coordinator.StartAsync(Path.Combine(Path.GetTempPath(), "node.exe"), Path.GetTempPath(), Path.Combine(Path.GetTempPath(), "settings.xml")));
+            coordinator.StartAsync(Path.Combine(Path.GetTempPath(), "node.exe"), Path.GetTempPath(), Path.Combine(Path.GetTempPath(), "settings.xml"), new SpotifyWorkerPipeSession()));
 
         Assert.AreEqual(0, factory.StartCalls);
         Assert.IsFalse(supervisor.HasOwnedProcess);
@@ -64,7 +64,7 @@ public sealed class BackendStartupCoordinatorTests
         };
         try
         {
-            await coordinator.StartWithCredentialsAsync(Path.Combine(root, "node.exe"), root, credentials);
+            await coordinator.StartWithCredentialsAsync(Path.Combine(root, "node.exe"), root, credentials, new SpotifyWorkerPipeSession());
             Assert.AreEqual(1, factory.StartCalls);
             Assert.AreEqual("dummy-client-secret", factory.LastSpec!.Environment["SPOTIFY_CLIENT_SECRET"]);
             await supervisor.StopAsync();
@@ -87,10 +87,10 @@ public sealed class BackendStartupCoordinatorTests
         {
             var node = Path.Combine(root, "node.exe");
             var settings = Path.Combine(root, "settings.xml");
-            await coordinator.StartAsync(node, root, settings);
+            await coordinator.StartAsync(node, root, settings, new SpotifyWorkerPipeSession());
             firstWorker.Exit(7);
 
-            await coordinator.StartAsync(node, root, settings);
+            await coordinator.StartAsync(node, root, settings, new SpotifyWorkerPipeSession());
 
             Assert.IsTrue(firstWorker.Disposed);
             Assert.AreEqual(2, factory.StartCalls);
@@ -110,7 +110,7 @@ public sealed class BackendStartupCoordinatorTests
         var coordinator = new BackendStartupCoordinator(supervisor, credentialReader);
         using var cancellation = new CancellationTokenSource();
 
-        var startTask = coordinator.StartAsync("node.exe", Path.GetTempPath(), "settings.xml", cancellation.Token);
+        var startTask = coordinator.StartAsync("node.exe", Path.GetTempPath(), "settings.xml", new SpotifyWorkerPipeSession(), cancellation.Token);
         await credentialReader.ReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
         cancellation.Cancel();
 

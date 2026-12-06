@@ -19,6 +19,7 @@ const { getUploadStatus } = require("./upload-status");
 const { MatchMemory, digest } = require('./match-memory');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const http = require('node:http');
 const { sourceKey, signature } = require('./track-match');
 
 const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID;
@@ -85,6 +86,7 @@ class Server {
     this.matchActions = new Set();
     this.skippedSongs = skippedSongs || new SkippedSongs();
     this.listener = null;
+    this.closeWorkerPipe = null;
     this.shuttingDown = false;
     this.shutdownPromise = null;
 
@@ -101,9 +103,10 @@ class Server {
     });
   }
 
-  serveExpress(port = 8888) {
+  serveExpress(port = 8888, pipeSession = null) {
     let app = express();
 
+    if (pipeSession) app.use(pipeSession.authorize);
     app
       .use(express.static(__dirname + "/public"))
       .use(express.json({ limit: "10mb" }))
@@ -465,6 +468,7 @@ class Server {
             const before = fs.statSync(found.path);
             if (expectedFileRevision !== `${before.size}:${before.mtimeMs}`) throw Object.assign(new Error('The local file has changed since this row was loaded. Refresh the song list before flagging it.'), { status: 409 });
             const hash = await digest(found.path), after = fs.statSync(found.path);
+            if (this.shuttingDown) throw Object.assign(new Error('The download engine is stopping. The existing version was kept.'), { status: 409 });
             if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) throw new Error('The file changed while it was being checked. It has been left in place.');
             const folder = path.join(directory, 'Rejected versions', `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`);
             fs.mkdirSync(folder, { recursive: true }); archived = path.join(folder, path.basename(found.path));
@@ -491,9 +495,26 @@ class Server {
       res.send(JSON.stringify(this.failedDownloads));
     });
 
-    const listener = app.listen(port, "127.0.0.1", () => {
-      console.log(`Listening on ${port}...`);
-    });
+    if (pipeSession) {
+      app.use((error, req, res, next) => {
+        if (res.headersSent) return next(error);
+        const status = error.status === 413 ? 413 : error.status === 400 ? 400 : 500;
+        return res.status(status).json({ error: status === 413 ? "Worker request is too large."
+          : status === 400 ? "Worker request contains invalid JSON." : "The worker could not handle the request." });
+      });
+    }
+
+    let listener;
+    if (pipeSession) {
+      listener = http.createServer(app);
+      listener.on('checkContinue', (req, res) => {
+        res.writeHead(417, { Connection: 'close' }).end();
+      });
+      this.closeWorkerPipe = pipeSession.connect(listener);
+      console.log('Waiting for the native app’s private connection.');
+    } else {
+      listener = app.listen(port, "127.0.0.1", () => console.log(`Listening on ${port}...`));
+    }
     this.listener = listener;
     listener.once("close", () => {
       if (!this.shuttingDown && this.slsk.close) this.slsk.close().catch(() => {});
@@ -512,6 +533,7 @@ class Server {
         controller.abort();
       }
 
+      this.closeWorkerPipe?.();
       const listenerClosed = new Promise(resolve => {
         if (!this.listener || !this.listener.listening) return resolve();
         this.listener.close(resolve);

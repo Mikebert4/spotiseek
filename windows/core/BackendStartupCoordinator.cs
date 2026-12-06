@@ -11,17 +11,19 @@ public sealed class BackendStartupCoordinator(
 
     private readonly Func<string, string?> _environmentReader = environmentReader ?? Environment.GetEnvironmentVariable;
 
-    public async Task StartAsync(string nodeExecutable, string serverDirectory, string encryptedSettingsPath, CancellationToken cancellationToken = default)
+    public async Task StartAsync(string nodeExecutable, string serverDirectory, string encryptedSettingsPath,
+        SpotifyWorkerPipeSession pipeSession, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(credentialReader);
         var credentials = await credentialReader.ReadAsync(encryptedSettingsPath, cancellationToken).ConfigureAwait(false);
-        await StartWithCredentialsAsync(nodeExecutable, serverDirectory, credentials, cancellationToken).ConfigureAwait(false);
+        await StartWithCredentialsAsync(nodeExecutable, serverDirectory, credentials, pipeSession, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task StartWithCredentialsAsync(
         string nodeExecutable,
         string serverDirectory,
         IReadOnlyDictionary<string, string> credentials,
+        SpotifyWorkerPipeSession pipeSession,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(supervisor);
@@ -39,7 +41,7 @@ public sealed class BackendStartupCoordinator(
         }
 
         var nullableCredentials = credentials.ToDictionary(pair => pair.Key, pair => (string?)pair.Value, StringComparer.OrdinalIgnoreCase);
-        var spec = NodeBackendLaunchSpecFactory.Create(nodeExecutable, serverDirectory, nullableCredentials, hostEnvironment);
+        var spec = NodeBackendLaunchSpecFactory.Create(nodeExecutable, serverDirectory, nullableCredentials, hostEnvironment, pipeSession);
         await supervisor.StartAsync(spec, cancellationToken).ConfigureAwait(false);
     }
 }

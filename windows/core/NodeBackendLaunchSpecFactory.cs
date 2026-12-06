@@ -13,10 +13,12 @@ public static class NodeBackendLaunchSpecFactory
         string nodeExecutable,
         string serverDirectory,
         IReadOnlyDictionary<string, string?> credentials,
-        IReadOnlyDictionary<string, string?> hostEnvironment)
+        IReadOnlyDictionary<string, string?> hostEnvironment,
+        SpotifyWorkerPipeSession pipeSession)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(hostEnvironment);
+        ArgumentNullException.ThrowIfNull(pipeSession);
         if (string.IsNullOrWhiteSpace(nodeExecutable) || !Path.IsPathFullyQualified(nodeExecutable))
             throw new ArgumentException("Node must be specified using its full executable path.", nameof(nodeExecutable));
         if (string.IsNullOrWhiteSpace(serverDirectory) || !Path.IsPathFullyQualified(serverDirectory))
@@ -39,13 +41,14 @@ public static class NodeBackendLaunchSpecFactory
             secretValues.Add(value);
         }
         environment["SPOTIFYSEEK_SUPERVISED"] = "1";
+        pipeSession.ConfigureChild(environment, secretValues);
 
         return new WorkerProcessSpec
         {
             Executable = Path.GetFullPath(nodeExecutable),
             WorkingDirectory = root,
             Arguments = ["index.js"],
-            ReadinessUri = new Uri("http://127.0.0.1:8888/status"),
+            ReadinessUri = new Uri(SpotifyWorkerApiClient.WorkerRoot, "status"),
             Environment = environment,
             SensitiveValues = secretValues.Distinct(StringComparer.Ordinal).ToArray(),
             InheritEnvironment = false,
