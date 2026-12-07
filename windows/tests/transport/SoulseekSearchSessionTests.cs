@@ -114,6 +114,192 @@ public sealed class SoulseekSearchSessionTests
     }
 
     [TestMethod]
+    public async Task TimedRestrictionClearsCachedAndQueuedSearchesAndPreventsLoginAcrossRestart()
+    {
+        using var policy = new LibraryFixture();
+        var clock = new WallClock();
+        await using var fixture = new SearchFixture(policy.Paths.SearchPolicy, clock);
+        var session = await fixture.ConnectAsync();
+        await using var broker = new SpotifySeekSearchBroker(session, fixture.Pacer);
+        clock.Advance(TimeSpan.FromSeconds(8));
+        var cached = new SpotifySeekSearchRequest("Cached", TimeSpan.FromMilliseconds(700));
+        var populate = broker.SearchAsync(cached, fixture.Deadline);
+        var first = await fixture.ReadSearchAsync();
+        using (var peer = await fixture.OpenPeerAsync())
+        {
+            await fixture.SendResultAsync(peer, first.Token, "Cached.mp3");
+            await fixture.FinishPeerAsync(peer);
+        }
+        Assert.HasCount(1, (await populate).Sources);
+        Assert.IsTrue((await broker.SearchAsync(cached, fixture.Deadline)).CacheHit);
+
+        clock.Advance(TimeSpan.FromSeconds(8));
+        var active = broker.SearchAsync(new("Active", TimeSpan.FromSeconds(5)), fixture.Deadline);
+        Assert.AreEqual("Active", (await fixture.ReadSearchAsync()).Query);
+        var paced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = broker.SearchAsync(new("Queued", SearchWindow, OnQueued: update =>
+        {
+            if (update.Reason == SpotifySeekSearchWaitReason.Pacing) paced.TrySetResult();
+        }), fixture.Deadline);
+        await paced.Task.WaitAsync(fixture.Deadline);
+
+        var timestamp = clock.GetUtcNow().AddSeconds(-10).ToUnixTimeSeconds();
+        var until = timestamp * 1000 + 30 * 60_000L;
+        await fixture.SendNoticeAsync(81, (uint)timestamp, "server", "You have been banned for 30 minutes.");
+        await fixture.ExpectAcknowledgementAsync(81);
+        await fixture.ExpectClosedAsync(fixture.ServerWire);
+        Func<Task>[] requests = [() => active, () => queued, () => broker.SearchAsync(cached, fixture.Deadline)];
+        foreach (var request in requests)
+        {
+            var failure = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(request);
+            Assert.AreEqual("SEARCH_RESTRICTED", failure.Code);
+            Assert.AreEqual(until, failure.RetryAtUnixMilliseconds);
+        }
+        var status = broker.GetStatus();
+        Assert.IsFalse(status.Connected);
+        Assert.AreEqual(0, status.CachedQueries);
+        Assert.AreEqual(until, status.Policy.PausedUntil);
+
+        await using var restarted = new SearchFixture(policy.Paths.SearchPolicy, clock);
+        var refused = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() => restarted.StartLocalAsync());
+        Assert.AreEqual("SEARCH_RESTRICTED", refused.Code);
+        Assert.AreEqual(until, refused.RetryAtUnixMilliseconds);
+        Assert.IsFalse(restarted.HasPendingLogin);
+        clock.Advance(TimeSpan.FromMilliseconds(until - clock.GetUtcNow().ToUnixTimeMilliseconds()));
+        await restarted.ConnectAsync();
+    }
+
+    [TestMethod]
+    public async Task BannedLoginPersistsTheLegacyThirtyMinuteDeadlineWithoutAdvertisingAPort()
+    {
+        using var policy = new LibraryFixture();
+        var clock = new WallClock();
+        await using var fixture = new SearchFixture(policy.Paths.SearchPolicy, clock);
+        var login = await fixture.StartLoginAsync(success: false, rejection: "BANNED");
+        var rejected = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() => login);
+        var until = clock.GetUtcNow().AddMinutes(30).ToUnixTimeMilliseconds();
+        Assert.AreEqual("SEARCH_RESTRICTED", rejected.Code);
+        Assert.AreEqual(until, rejected.RetryAtUnixMilliseconds);
+        await fixture.ExpectClosedAsync(fixture.ServerWire);
+
+        await using var restarted = new SearchFixture(policy.Paths.SearchPolicy, clock);
+        var blocked = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() => restarted.StartLocalAsync());
+        Assert.AreEqual(until, blocked.RetryAtUnixMilliseconds);
+        Assert.IsFalse(restarted.HasPendingLogin);
+    }
+
+    [TestMethod]
+    public async Task ASavedConnectionCooldownIsNotReportedAsAServerRestriction()
+    {
+        using var policy = new LibraryFixture();
+        var clock = new WallClock();
+        var until = clock.GetUtcNow().AddSeconds(30).ToUnixTimeMilliseconds();
+        using (var previous = new SpotifySeekSearchPacer(policy.Paths.SearchPolicy,
+            unixMillisecondsNow: () => clock.GetUtcNow().ToUnixTimeMilliseconds()))
+            previous.PauseUntil(until, "Connection lost. Waiting before reconnecting.");
+        await using var fixture = new SearchFixture(policy.Paths.SearchPolicy, clock);
+
+        var paused = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() => fixture.StartLocalAsync());
+        Assert.AreEqual("SEARCH_PAUSED", paused.Code);
+        Assert.AreEqual(until, paused.RetryAtUnixMilliseconds);
+        Assert.IsFalse(fixture.HasPendingLogin);
+    }
+
+    [TestMethod]
+    public async Task StaleServerNoticeIsAcknowledgedAndAPeerNoticeCannotPauseSearches()
+    {
+        var clock = new WallClock();
+        await using var fixture = new SearchFixture(clock: clock);
+        var session = await fixture.ConnectAsync();
+        var now = clock.GetUtcNow().ToUnixTimeSeconds();
+        await fixture.SendNoticeAsync(8, (uint)now, "fixture-peer", "You have been banned for 30 minutes.");
+        await fixture.SendNoticeAsync(9, (uint)(now - 120), "Server", "You have been banned for 1 minute.");
+        // Only the recognised notice receives an ACK. Its deadline has already expired.
+        await fixture.ExpectAcknowledgementAsync(9);
+        Assert.IsNull(session.TerminalFailure);
+        Assert.IsNull(fixture.Pacer.Snapshot().PausedUntil);
+
+        var search = session.SearchAsync("Still connected", SearchWindow, fixture.Deadline);
+        var sent = await fixture.ReadSearchAsync();
+        using var peer = await fixture.OpenPeerAsync();
+        await fixture.SendResultAsync(peer, sent.Token, "Still connected.mp3");
+        await fixture.FinishPeerAsync(peer);
+        Assert.AreEqual("Still connected.mp3", (await search).Single().File);
+    }
+
+    [TestMethod]
+    public async Task PersistenceFailureClosesTheSessionInsteadOfAcknowledgingAnUnsavedRestriction()
+    {
+        using var policy = new LibraryFixture();
+        var clock = new WallClock();
+        await using var fixture = new SearchFixture(policy.Paths.SearchPolicy, clock);
+        var session = await fixture.ConnectAsync();
+        clock.Advance(TimeSpan.FromSeconds(8));
+        Assert.IsTrue(fixture.Pacer.TryReserve());
+        var original = await File.ReadAllBytesAsync(policy.Paths.SearchPolicy, fixture.Deadline);
+
+        using (File.Open(policy.Paths.SearchPolicy, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await fixture.SendNoticeAsync(33, 0, "server", "You have been banned for 30 minutes.");
+            await fixture.ExpectClosedAsync(fixture.ServerWire);
+            Assert.AreEqual("SEARCH_POLICY_UNAVAILABLE", session.TerminalFailure?.Code);
+        }
+        CollectionAssert.AreEqual(original, await File.ReadAllBytesAsync(policy.Paths.SearchPolicy, fixture.Deadline));
+        Assert.IsFalse(fixture.Pacer.TryReserve());
+    }
+
+    [TestMethod]
+    public async Task ClosingDuringASaveStillReportsWhenTheRestrictionCannotBeSaved()
+    {
+        using var policy = new LibraryFixture();
+        var clock = new WallClock();
+        await using var fixture = new SearchFixture(policy.Paths.SearchPolicy, clock);
+        var session = await fixture.ConnectAsync();
+        var terminal = new TaskCompletionSource<SpotifySeekSearchException>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.SessionClosed += failure => terminal.TrySetResult(failure);
+        clock.Advance(TimeSpan.FromSeconds(8));
+        Assert.IsTrue(fixture.Pacer.TryReserve());
+        var policyPath = policy.Paths.SearchPolicy;
+        using var preventReplace = File.Open(policyPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var reachedMutex = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseMutex = new ManualResetEventSlim();
+        var holding = Task.Run(() =>
+        {
+            using var mutex = new Mutex(false, SpotifySeekSearchPacer.CreateMutexName(policyPath));
+            if (!mutex.WaitOne(TimeSpan.FromSeconds(5))) throw new TimeoutException("Fixture could not lock the pacing state.");
+            try
+            {
+                reachedMutex.SetResult();
+                Assert.IsTrue(releaseMutex.Wait(TimeSpan.FromSeconds(8)));
+            }
+            finally { mutex.ReleaseMutex(); }
+        });
+        try
+        {
+            await reachedMutex.Task.WaitAsync(fixture.Deadline);
+            var search = session.SearchAsync("Cancelled while policy is saving", TimeSpan.FromSeconds(5), fixture.Deadline);
+            await fixture.ReadSearchAsync();
+            await fixture.SendNoticeAsync(82, 0, "server", "You have been banned for 30 minutes.");
+            var stopped = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() => search);
+            Assert.AreEqual("SEARCH_RESTRICTED", stopped.Code);
+
+            var closing = fixture.DisposeSessionAsync().AsTask();
+            Assert.IsFalse(closing.IsCompleted);
+            Assert.IsFalse(terminal.Task.IsCompleted, "The session must wait for the final policy outcome.");
+            releaseMutex.Set();
+            var failure = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() => closing);
+            Assert.AreEqual("SEARCH_POLICY_UNAVAILABLE", failure.Code);
+            Assert.AreEqual(failure.Code, (await terminal.Task.WaitAsync(fixture.Deadline)).Code);
+            Assert.AreEqual(failure.Code, session.TerminalFailure?.Code);
+        }
+        finally
+        {
+            releaseMutex.Set();
+            await holding;
+        }
+    }
+
+    [TestMethod]
     public async Task IndirectSearchPeerReceivesTheConnectionTokenAndReturnsTheDistinctSearchToken()
     {
         await using var fixture = new SearchFixture();
@@ -180,7 +366,7 @@ public sealed class SoulseekSearchSessionTests
     {
         await using var fixture = new SearchFixture();
         var session = await fixture.ConnectAsync();
-        await using var broker = new SpotifySeekSearchBroker(session, new SpotifySeekSearchPacer());
+        await using var broker = new SpotifySeekSearchBroker(session, fixture.Pacer);
         var first = broker.SearchAsync(new SpotifySeekSearchRequest("First", SearchWindow), fixture.Deadline);
         var search = await fixture.ReadSearchAsync();
         using var stopQueued = CancellationTokenSource.CreateLinkedTokenSource(fixture.Deadline);
@@ -204,10 +390,11 @@ public sealed class SoulseekSearchSessionTests
     }
 
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(true, false)]
-    [DataRow(false, true)]
-    public async Task BatchSearchesAndReceivesAFileThroughTheSameNativeSession(bool indirect, bool cancel)
+    [DataRow(false, "complete")]
+    [DataRow(true, "complete")]
+    [DataRow(false, "cancel")]
+    [DataRow(false, "restriction")]
+    public async Task BatchSearchesAndReceivesAFileThroughTheSameNativeSession(bool indirect, string outcome)
     {
         const string uri = "spotify:track:fixture";
         const string remotePath = "Music\\LUCØ – Superstar.mp3";
@@ -217,7 +404,7 @@ public sealed class SoulseekSearchSessionTests
         using var library = new LibraryFixture();
         using var history = SpotifyNativeDownloadHistory.Open(library.Paths);
         var session = await fixture.ConnectAsync();
-        await using var broker = new SpotifySeekSearchBroker(session, new SpotifySeekSearchPacer());
+        await using var broker = new SpotifySeekSearchBroker(session, fixture.Pacer);
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker), session.DownloadAsync,
             history: history);
         var track = new SpotifyTrackMetadata("LUCØ", "Superstar", 210_000);
@@ -281,21 +468,29 @@ public sealed class SoulseekSearchSessionTests
         }
         var payload = new byte[] { 3, 4, 8, 9, 15, 16, 23, 42 };
 
-        if (cancel)
+        if (outcome != "complete")
         {
             await file.Wire.WriteAsync(payload.AsMemory(0, 3), fixture.Deadline);
             await startedWriting.Task.WaitAsync(fixture.Deadline);
-            stop.Cancel();
-            await Assert.ThrowsAsync<OperationCanceledException>(() => run);
+            if (outcome == "restriction")
+            {
+                await fixture.SendNoticeAsync(24, 0, "server", "You have been banned for 30 minutes.");
+                await fixture.ExpectAcknowledgementAsync(24);
+                Assert.AreEqual("SEARCH_RESTRICTED", (await run).Single().Error?.Code);
+            }
+            else
+            {
+                stop.Cancel();
+                await Assert.ThrowsAsync<OperationCanceledException>(() => run);
+                var stillConnected = session.SearchAsync("After cancellation", SearchWindow, fixture.Deadline);
+                var after = await fixture.ReadSearchAsync();
+                using var peer = await fixture.OpenPeerAsync();
+                await fixture.SendResultAsync(peer, after.Token, "Other song.mp3");
+                await fixture.FinishPeerAsync(peer);
+                Assert.AreEqual("Other song.mp3", (await stillConnected).Single().File);
+            }
             Assert.IsEmpty(Directory.GetFiles(library.Music));
             Assert.IsFalse(File.Exists(library.Paths.DownloadHistory));
-
-            var stillConnected = session.SearchAsync("After cancellation", SearchWindow, fixture.Deadline);
-            var after = await fixture.ReadSearchAsync();
-            using var peer = await fixture.OpenPeerAsync();
-            await fixture.SendResultAsync(peer, after.Token, "Other song.mp3");
-            await fixture.FinishPeerAsync(peer);
-            Assert.AreEqual("Other song.mp3", (await stillConnected).Single().File);
         }
         else
         {
@@ -362,14 +557,22 @@ public sealed class SoulseekSearchSessionTests
     {
         private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(10));
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly TimeProvider? _clock;
         private TcpClient? _server;
         private SoulseekSearchSession? _session;
         private IPEndPoint? _advertised;
 
         public CancellationToken Deadline => _deadline.Token;
         public NetworkStream ServerWire => _server!.GetStream();
+        public SpotifySeekSearchPacer Pacer { get; }
 
-        public SearchFixture() => _listener.Start();
+        public SearchFixture(string? policyPath = null, TimeProvider? clock = null)
+        {
+            _clock = clock;
+            Pacer = new SpotifySeekSearchPacer(policyPath, unixMillisecondsNow: clock is null
+                ? null : () => clock.GetUtcNow().ToUnixTimeMilliseconds());
+            _listener.Start();
+        }
 
         public async Task<SoulseekSearchSession> ConnectAsync(TimeSpan? handshakeTimeout = null)
         {
@@ -383,10 +586,10 @@ public sealed class SoulseekSearchSessionTests
             return _session = await start;
         }
 
-        public async Task<Task<SoulseekSearchSession>> StartLoginAsync(bool success, TimeSpan? handshakeTimeout = null)
+        public async Task<Task<SoulseekSearchSession>> StartLoginAsync(bool success, TimeSpan? handshakeTimeout = null,
+            string rejection = "fixture rejection")
         {
-            var start = SoulseekSearchSession.ConnectLocalAsync((IPEndPoint)_listener.LocalEndpoint,
-                "fixture", "fixture-password", 177, 1, Deadline, peerHandshakeTimeout: handshakeTimeout);
+            var start = StartLocalAsync(handshakeTimeout);
             _server = await _listener.AcceptTcpClientAsync(Deadline);
             using (var login = await ReadServerMessageAsync())
             {
@@ -401,7 +604,7 @@ public sealed class SoulseekSearchSessionTests
             {
                 writer.Write(1U);
                 writer.Write((byte)(success ? 1 : 0));
-                SoulseekTestWire.WriteText(writer, success ? "fixture welcome" : "fixture rejection");
+                SoulseekTestWire.WriteText(writer, success ? "fixture welcome" : rejection);
                 if (success)
                 {
                     writer.Write(0x7F000001U);
@@ -411,6 +614,12 @@ public sealed class SoulseekSearchSessionTests
             }, Deadline);
             return start;
         }
+
+        public bool HasPendingLogin => _listener.Pending();
+
+        public Task<SoulseekSearchSession> StartLocalAsync(TimeSpan? handshakeTimeout = null) =>
+            SoulseekSearchSession.ConnectLocalAsync((IPEndPoint)_listener.LocalEndpoint,
+                "fixture", "fixture-password", 177, 1, Pacer, Deadline, _clock, handshakeTimeout);
 
         public async Task<(uint Token, string Query)> ReadSearchAsync()
         {
@@ -613,6 +822,25 @@ public sealed class SoulseekSearchSessionTests
         public Task SendReloggedAsync() =>
             SoulseekTestWire.WriteAsync(ServerWire, writer => writer.Write(41U), Deadline);
 
+        public Task SendNoticeAsync(uint id, uint timestamp, string from, string message) =>
+            SoulseekTestWire.WriteAsync(ServerWire, writer =>
+            {
+                writer.Write(22U);
+                writer.Write(id);
+                writer.Write(timestamp);
+                SoulseekTestWire.WriteText(writer, from);
+                SoulseekTestWire.WriteText(writer, message);
+                writer.Write((byte)1);
+            }, Deadline);
+
+        public async Task ExpectAcknowledgementAsync(uint id)
+        {
+            using var message = await ReadServerMessageAsync();
+            Assert.AreEqual(23U, message.ReadUInt32());
+            Assert.AreEqual(id, message.ReadUInt32());
+            Assert.AreEqual(message.BaseStream.Length, message.BaseStream.Position);
+        }
+
         public Task InviteAsync(IPEndPoint endpoint, uint callbackToken, string type = "P") =>
             SoulseekTestWire.WriteAsync(ServerWire, writer =>
             {
@@ -646,11 +874,19 @@ public sealed class SoulseekSearchSessionTests
         private static string ReadText(BinaryReader reader) =>
             System.Text.Encoding.UTF8.GetString(reader.ReadBytes(checked((int)reader.ReadUInt32())));
 
+        public ValueTask DisposeSessionAsync()
+        {
+            var session = _session;
+            _session = null;
+            return session is null ? ValueTask.CompletedTask : session.DisposeAsync();
+        }
+
         public async ValueTask DisposeAsync()
         {
-            if (_session is not null) await _session.DisposeAsync();
+            await DisposeSessionAsync();
             _server?.Dispose();
             _listener.Stop();
+            Pacer.Dispose();
             _deadline.Dispose();
         }
     }
@@ -668,5 +904,12 @@ public sealed class SoulseekSearchSessionTests
         public string Music => Path.Combine(_root, "Music");
         public SpotifySeekDataPaths Paths => SpotifySeekDataPaths.FromArguments(_root);
         public void Dispose() => Directory.Delete(_root, recursive: true);
+    }
+
+    private sealed class WallClock : TimeProvider
+    {
+        private long _ticks = new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero).Ticks;
+        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
+        public void Advance(TimeSpan amount) => Interlocked.Add(ref _ticks, amount.Ticks);
     }
 }

@@ -343,6 +343,31 @@ public sealed class SpotifySeekSearchBrokerTests
         Assert.AreEqual(1, client.DisposeCount, "Repeated disposal must share the original result.");
     }
 
+    [TestMethod]
+    public async Task TerminalSessionInvalidatesTheCacheAndRejectsALateSuccessfulResult()
+    {
+        var client = new FakeClient();
+        await using var broker = CreateBroker(client);
+        var cacheRequest = new SpotifySeekSearchRequest("cache before restriction", TimeSpan.FromSeconds(2));
+        var cached = broker.SearchAsync(cacheRequest);
+        await client.WaitForCallCountAsync(1);
+        client.CompleteCall(0, [new("fixture", "Cached.mp3", 100)]);
+        Assert.HasCount(1, (await cached).Sources);
+        Assert.IsTrue((await broker.SearchAsync(cacheRequest)).CacheHit);
+
+        var active = broker.SearchAsync(new SpotifySeekSearchRequest("late active hit", TimeSpan.FromSeconds(2)));
+        await client.WaitForCallCountAsync(2);
+        client.CloseForTest(new SpotifySeekSearchException("SEARCH_RESTRICTED", "Fixture restriction.", retryAtUnixMilliseconds: 42));
+        client.CompleteCall(1, [new("fixture", "Late.mp3", 100)]);
+
+        var failure = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() => active);
+        Assert.AreEqual("SEARCH_RESTRICTED", failure.Code);
+        Assert.AreEqual(42L, failure.RetryAtUnixMilliseconds);
+        Assert.ThrowsExactly<SpotifySeekSearchException>(() => broker.SearchAsync(cacheRequest));
+        Assert.AreEqual(0, broker.GetStatus().CachedQueries);
+        Assert.IsFalse(broker.GetStatus().Connected);
+    }
+
     private static SpotifySeekSearchBroker CreateBroker(
         FakeClient client,
         long intervalMilliseconds = 1,
@@ -356,7 +381,8 @@ public sealed class SpotifySeekSearchBrokerTests
         });
 
     private sealed class FakeClient(bool immediate = false, bool failDispose = false,
-        ManualResetEventSlim? cancelGate = null, ManualResetEventSlim? cancelEntered = null) : ISoulseekSearchClient
+        ManualResetEventSlim? cancelGate = null, ManualResetEventSlim? cancelEntered = null)
+        : ISoulseekSearchClient, ISoulseekSearchSessionStatus
     {
         private readonly ConcurrentQueue<FakeRequest> calls = new();
         private readonly ConcurrentQueue<(string Query, DateTimeOffset StartedAt)> starts = new();
@@ -369,6 +395,14 @@ public sealed class SpotifySeekSearchBrokerTests
         public int ActiveNow => Volatile.Read(ref active);
         public int DisposeCount => disposeCount;
         public DateTimeOffset[] StartTimes => starts.Select(x => x.StartedAt).ToArray();
+        public SpotifySeekSearchException? TerminalFailure { get; private set; }
+        public event Action<SpotifySeekSearchException>? SessionClosed;
+
+        public void CloseForTest(SpotifySeekSearchException failure)
+        {
+            TerminalFailure = failure;
+            SessionClosed?.Invoke(failure);
+        }
 
         public Task<IReadOnlyList<SoulseekTrackSource>> SearchAsync(string query, TimeSpan timeout, CancellationToken cancellationToken)
         {

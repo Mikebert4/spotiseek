@@ -27,7 +27,7 @@ internal sealed partial class SoulseekSearchSession
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            if (_closed) throw PeerUnavailable();
+            if (_closed || _restrictionUntil is not null) throw ClosedError();
             if (_activeTransfers >= MaximumTransfers)
                 throw new InvalidOperationException("The native session has exhausted its transfer capacity.");
             _activeTransfers++;
@@ -35,7 +35,7 @@ internal sealed partial class SoulseekSearchSession
 
         try
         {
-            using var transfer = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
+            using var transfer = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _workStop.Token);
             var token = transfer.Token;
             var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             while (true)
@@ -68,14 +68,14 @@ internal sealed partial class SoulseekSearchSession
                 released.TrySetResult();
             }
         }
-        catch (OperationCanceledException) when (_stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (_workStop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            throw PeerUnavailable();
+            throw ClosedError();
         }
-        catch (SpotifySeekSearchException) when (_stop.IsCancellationRequested)
+        catch (SpotifySeekSearchException) when (cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw PeerUnavailable();
+            throw;
         }
         catch (ObjectDisposedException) when (_stop.IsCancellationRequested)
         {
@@ -99,7 +99,7 @@ internal sealed partial class SoulseekSearchSession
         var pending = new PendingFile(address);
         lock (_gate)
         {
-            if (_closed) throw PeerUnavailable();
+            if (_closed || _restrictionUntil is not null) throw ClosedError();
             _reverseFiles.Add(peer, pending);
         }
         try
@@ -121,7 +121,7 @@ internal sealed partial class SoulseekSearchSession
         bool send;
         lock (_gate)
         {
-            if (_closed) throw PeerUnavailable();
+            if (_closed || _restrictionUntil is not null) throw ClosedError();
             send = !_addresses.TryGetValue(peer, out pending!);
             if (send)
             {
@@ -175,7 +175,7 @@ internal sealed partial class SoulseekSearchSession
         var refused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
         {
-            if (_closed) throw PeerUnavailable();
+            if (_closed || _restrictionUntil is not null) throw ClosedError();
             token = NextTokenLocked();
             _peerRefusals.Add(token, refused);
         }

@@ -252,6 +252,10 @@ internal sealed class SpotifyNativeDownloadBatch(
             {
                 return Failed(TimeoutFailure(error));
             }
+            catch (SpotifySeekSearchException error)
+            {
+                return Failed(new(error.Code, error.Message));
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 return Failed(new("FILE_ERROR", error.Message));

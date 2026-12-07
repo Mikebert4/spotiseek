@@ -43,10 +43,12 @@ public sealed record SpotifySeekSearchBrokerStatus(
     bool PolicyFaulted,
     SpotifySeekSearchPolicySnapshot Policy);
 
-public sealed class SpotifySeekSearchException(string code, string message, Exception? inner = null)
+public sealed class SpotifySeekSearchException(
+    string code, string message, Exception? inner = null, long? retryAtUnixMilliseconds = null)
     : Exception(message, inner)
 {
     public string Code { get; } = code;
+    public long? RetryAtUnixMilliseconds { get; } = retryAtUnixMilliseconds;
 }
 
 /// <summary>
@@ -57,6 +59,12 @@ public sealed class SpotifySeekSearchException(string code, string message, Exce
 public interface ISoulseekSearchClient : IAsyncDisposable
 {
     Task<IReadOnlyList<SoulseekTrackSource>> SearchAsync(string query, TimeSpan timeout, CancellationToken cancellationToken);
+}
+
+internal interface ISoulseekSearchSessionStatus
+{
+    SpotifySeekSearchException? TerminalFailure { get; }
+    event Action<SpotifySeekSearchException>? SessionClosed;
 }
 
 public sealed record SpotifySeekSearchBrokerOptions
@@ -100,6 +108,7 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
     private bool connected = true;
     private bool disposed;
     private Exception? policyFault;
+    private SpotifySeekSearchException? sessionFailure;
 
     public SpotifySeekSearchBroker(
         ISoulseekSearchClient client,
@@ -113,6 +122,11 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
         this.timeProvider = timeProvider ?? TimeProvider.System;
         ValidateOptions(this.options);
         pumpTask = PumpAsync();
+        if (client is ISoulseekSearchSessionStatus status)
+        {
+            status.SessionClosed += OnSessionClosed;
+            if (status.TerminalFailure is { } failure) OnSessionClosed(failure);
+        }
     }
 
     public event Action<Exception>? PolicyFaulted;
@@ -131,6 +145,8 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
             throw new ArgumentOutOfRangeException(nameof(request), "Queue timeout must be between zero and one day.");
         if (cancellationToken.IsCancellationRequested)
             throw Cancelled();
+        if (client is ISoulseekSearchSessionStatus { TerminalFailure: { } terminal })
+            throw terminal;
 
         var key = request.Query.ToLowerInvariant();
         var joinedAt = timeProvider.GetTimestamp();
@@ -141,6 +157,8 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
         lock (gate)
         {
             ThrowIfDisposedLocked();
+            if (sessionFailure is not null) throw sessionFailure;
+            if (policyFault is not null) throw PolicyFailure(policyFault);
             if (!request.Fresh && TryGetCachedLocked(key, out var sources))
                 cachedResponse = new SpotifySeekSearchResponse(sources, TimeSpan.Zero, TimeSpan.Zero, CacheHit: true);
             else if (inFlight.TryGetValue(key, out entry))
@@ -155,9 +173,6 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
             }
             else
             {
-                if (policyFault is not null)
-                    throw PolicyFailure(policyFault);
-
                 entry = new QueryEntry(key, request.Query, request.Timeout);
                 entry.QueueNode = queue.AddLast(entry);
                 inFlight.Add(key, entry);
@@ -186,13 +201,35 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
         lock (gate)
         {
             ThrowIfDisposedLocked();
-            connected = value;
+            connected = value && sessionFailure is null;
         }
         SignalPump();
     }
 
     /// <summary>Wake the scheduler after an externally handled cooldown or policy change.</summary>
     public void NotifyPolicyChanged() => SignalPump();
+
+    private void OnSessionClosed(SpotifySeekSearchException failure)
+    {
+        QueryEntry[] entries;
+        bool policyUnavailable;
+        lock (gate)
+        {
+            if (disposed || sessionFailure is not null) return;
+            sessionFailure = failure;
+            connected = false;
+            cache.Clear();
+            cacheOrder.Clear();
+            cachedResultCount = 0;
+            policyUnavailable = failure.Code == "SEARCH_POLICY_UNAVAILABLE" && policyFault is null;
+            if (policyUnavailable) policyFault = failure;
+            entries = queue.ToArray();
+        }
+        foreach (var entry in entries) CompleteEntry(entry, null, failure);
+        if (policyUnavailable)
+            try { PolicyFaulted?.Invoke(failure); } catch { }
+        SignalPump();
+    }
 
     /// <summary>
     /// Permanently closes this broker to new searches after a persisted restriction
@@ -265,6 +302,7 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
         }
 
         CancelSafely(stopping);
+        if (client is ISoulseekSearchSessionStatus status) status.SessionClosed -= OnSessionClosed;
         try { scheduledWake?.Cancel(); } catch { }
         _ = DisposeCoreAsync(entries, completion);
         return new ValueTask(completion.Task);
@@ -564,6 +602,7 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
             if (entry.Completed)
                 return;
 
+            failure = sessionFailure ?? failure;
             completedAt = timeProvider.GetTimestamp();
             entry.Completed = true;
             if (entry.Started)

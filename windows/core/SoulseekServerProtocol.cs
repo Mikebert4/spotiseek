@@ -15,6 +15,8 @@ internal static class SoulseekServerProtocol
     public const uint GetPeerAddress = 3;
     public const int MaximumServerFrame = 1024 * 1024;
     public const uint ConnectToPeer = 18;
+    public const uint PrivateMessage = 22;
+    private const uint AcknowledgePrivateMessage = 23;
     public const uint CantConnectToPeer = 1001;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
@@ -69,6 +71,13 @@ internal static class SoulseekServerProtocol
             SoulseekWireWriter.WriteText(writer, "P");
         }, cancellationToken);
 
+    public static Task WriteMessageAcknowledgementAsync(Stream wire, uint id, CancellationToken cancellationToken) =>
+        SoulseekWireWriter.WriteFrameAsync(wire, writer =>
+        {
+            writer.Write(AcknowledgePrivateMessage);
+            writer.Write(id);
+        }, cancellationToken);
+
     public static (string Peer, IPEndPoint? Endpoint) ReadPeerAddress(byte[] frame)
     {
         using var reader = new BinaryReader(new MemoryStream(frame, writable: false));
@@ -120,7 +129,7 @@ internal static class SoulseekServerProtocol
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    public static async Task<bool> ReadLoginResultAsync(Stream wire, CancellationToken cancellationToken)
+    public static async Task<(bool Accepted, bool Restricted)> ReadLoginResultAsync(Stream wire, CancellationToken cancellationToken)
     {
         var body = await SoulseekWireReader.ReadFrameAsync(wire, sizeof(uint) + sizeof(byte), MaximumServerFrame,
             cancellationToken).ConfigureAwait(false);
@@ -131,14 +140,14 @@ internal static class SoulseekServerProtocol
                 throw new InvalidDataException("The server sent an unexpected message before login.");
 
             var result = ReadFlag(reader);
-            _ = SoulseekWireReader.ReadText(reader);
+            var message = SoulseekWireReader.ReadText(reader);
             if (result)
             {
                 _ = reader.ReadUInt32(); // IP address reported by the server.
                 _ = SoulseekWireReader.ReadText(reader); // Returned login checksum.
                 _ = ReadFlag(reader); // Supporter flag.
             }
-            return result;
+            return (result, !result && string.Equals(message, "BANNED", StringComparison.OrdinalIgnoreCase));
         }
         finally { CryptographicOperations.ZeroMemory(body); }
     }

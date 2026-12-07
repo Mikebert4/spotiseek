@@ -308,7 +308,7 @@ public sealed class SpotifySeekSearchPacer : IDisposable
         return left + right;
     }
 
-    private static string CreateMutexName(string path)
+    internal static string CreateMutexName(string path)
     {
         var identity = Path.GetFullPath(path).ToUpperInvariant();
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));

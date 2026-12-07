@@ -21,6 +21,6 @@ internal static class SoulseekServerProbe
         return true;
     }
 
-    internal static Task<bool> ReadLoginResultAsync(Stream wire, CancellationToken cancellationToken) =>
-        SoulseekServerProtocol.ReadLoginResultAsync(wire, cancellationToken);
+    internal static async Task<bool> ReadLoginResultAsync(Stream wire, CancellationToken cancellationToken) =>
+        (await SoulseekServerProtocol.ReadLoginResultAsync(wire, cancellationToken)).Accepted;
 }
