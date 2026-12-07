@@ -607,6 +607,59 @@ public sealed class SoulseekFileTransferProbeTests
         CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
     }
 
+    [TestMethod]
+    public async Task MidFileDisconnectRetriesADifferentPeerAfterClosingAndRemovingThePartial()
+    {
+        const string replacement = "fixture-replacement";
+        await using var listener = new SoulseekIncomingConnections();
+        await using var first = new TransferFixture(PeerName, listener);
+        await using var second = new TransferFixture(replacement, listener);
+        var peers = new List<string?>();
+        var broker = new ScriptedBroker();
+        var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
+            (source, destination, budget, report, token) =>
+            {
+                peers.Add(source.User);
+                var fixture = source.User == PeerName ? first : second;
+                return fixture.RunBatchAttemptAsync(destination, budget, report, token);
+            });
+        var track = new SpotifyTrackMetadata("LUCØ", "Superstar", 210_000);
+        var initial = new SoulseekTrackSource(PeerName, RemotePath, 8, 210, true, 100, "320", ".mp3");
+        var samePeer = initial with { User = PeerName.ToUpperInvariant(), File = "Other" + (char)92 + Title, Speed = 80 };
+        var alternate = initial with { User = replacement, Speed = 50 };
+        var run = batch.RunAsync([new SpotifyNativeDownloadItem(new SpotifyTrackSearchRequest(track, ".mp3",
+            Context: new SpotifyTrackSearchContext(Results: [initial, samePeer, alternate])), _ => first.Destination)],
+            1, cancellationToken: first.Deadline);
+
+        await first.AcceptDirectAsync();
+        await first.OfferAsync(SmallSource);
+        var interrupted = await first.OpenFileAsync();
+        await first.ExpectOffsetAsync(interrupted);
+        await interrupted.WriteAsync(new byte[] { 91, 92, 93 }, first.Deadline);
+        await first.WaitForProgressAsync();
+        Assert.HasCount(1, Directory.GetFiles(first.Root, "*.partial"));
+        first.CloseUploadSide();
+        await second.AcceptDirectAsync();
+        Assert.IsEmpty(Directory.GetFiles(first.Root));
+        await ExpectClosedAsync(first.ControlWire, first.Deadline);
+        await ExpectClosedAsync(interrupted, first.Deadline);
+
+        await second.OfferAsync(SmallSource);
+        var received = await second.OpenFileAsync();
+        await second.ExpectOffsetAsync(received);
+        var payload = new byte[] { 1, 1, 2, 3, 5, 8, 13, 21 };
+        await received.WriteAsync(payload, second.Deadline);
+        var result = (await run)[0];
+
+        Assert.AreEqual(2, result.Attempts);
+        Assert.AreEqual(SoulseekFileReceipt.Downloaded, result.Receipt);
+        Assert.AreEqual(replacement, result.Search?.SelectedSource?.User);
+        CollectionAssert.AreEqual(new[] { PeerName, replacement }, peers);
+        CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(first.Destination, first.Deadline));
+        CollectionAssert.AreEqual(new[] { first.Destination }, Directory.GetFiles(first.Root));
+        Assert.AreEqual(0, broker.CallCount);
+    }
+
     private static Socket BindWithoutListening()
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
@@ -670,6 +723,18 @@ public sealed class SoulseekFileTransferProbeTests
                     _firstWrite.TrySetResult();
                     if (cancelAtFinalWrite && received == (long)source.Size) Stop.Cancel();
                 }, Stop.Token, rendezvous, _sharedListener, budget);
+        }
+
+        public Task<SoulseekFileReceipt> RunBatchAttemptAsync(
+            string destination, SoulseekTransferBudget budget, Action<long> report, CancellationToken cancellationToken)
+        {
+            _download = SoulseekFileTransferProbe.DownloadAsync((IPEndPoint)ControlListener.LocalEndpoint,
+                null, "fixture-client", _peerName, SmallSource, destination, received =>
+                {
+                    _firstWrite.TrySetResult();
+                    report(received);
+                }, cancellationToken, sharedListener: _sharedListener, budget: budget, budgetAlreadyActive: true);
+            return _download;
         }
 
         public async Task BeginAsync(SoulseekPeerFile source, bool cancelAtFinalWrite = false)

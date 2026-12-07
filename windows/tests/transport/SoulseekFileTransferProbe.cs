@@ -17,7 +17,8 @@ internal static class SoulseekFileTransferProbe
         IPEndPoint peerEndpoint, TcpListener? fileListener, string localUser,
         string expectedPeer, SoulseekPeerFile source, string destination, Action<long>? progress,
         CancellationToken cancellationToken, SoulseekTestRendezvous? rendezvous = null,
-        SoulseekIncomingConnections? sharedListener = null, SoulseekTransferBudget? budget = null)
+        SoulseekIncomingConnections? sharedListener = null, SoulseekTransferBudget? budget = null,
+        bool budgetAlreadyActive = false)
     {
         if ((sharedListener is null) == (fileListener is null) || !IPAddress.IsLoopback(peerEndpoint.Address) ||
             (sharedListener?.Endpoint ?? fileListener!.LocalEndpoint) is not IPEndPoint fileEndpoint ||
@@ -32,7 +33,9 @@ internal static class SoulseekFileTransferProbe
             return SoulseekFileReceipt.Exists;
 
         var transferBudget = budget ?? new SoulseekTransferBudget();
-        return await transferBudget.RunAttemptAsync(TransferAsync, cancellationToken);
+        return budgetAlreadyActive
+            ? await TransferAsync(cancellationToken)
+            : await transferBudget.RunAttemptAsync(TransferAsync, cancellationToken);
 
         async Task<SoulseekFileReceipt> TransferAsync(CancellationToken attemptToken)
         {
