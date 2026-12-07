@@ -19,18 +19,21 @@ internal sealed class SoulseekIncomingConnections : IAsyncDisposable
     private readonly HashSet<Route> _seen = new();
     private readonly Task[] _readers;
     private readonly TimeSpan _handshakeTimeout;
+    private readonly Func<Stream, string, CancellationToken, Task>? _receivePeerSearch;
     private Task? _shutdown;
     private bool _closing;
 
     public IPEndPoint Endpoint { get; }
 
-    public SoulseekIncomingConnections(int handshakeSlots = 8, TimeSpan? handshakeTimeout = null)
+    public SoulseekIncomingConnections(int handshakeSlots = 8, TimeSpan? handshakeTimeout = null,
+        Func<Stream, string, CancellationToken, Task>? receivePeerSearch = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(handshakeSlots, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(handshakeSlots, 32);
         _handshakeTimeout = handshakeTimeout ?? TimeSpan.FromSeconds(5);
         if (_handshakeTimeout <= TimeSpan.Zero || _handshakeTimeout > TimeSpan.FromMinutes(1))
             throw new ArgumentOutOfRangeException(nameof(handshakeTimeout));
+        _receivePeerSearch = receivePeerSearch;
 
         _listener.Start(backlog: handshakeSlots * 2);
         Endpoint = (IPEndPoint)_listener.LocalEndpoint;
@@ -98,7 +101,7 @@ internal sealed class SoulseekIncomingConnections : IAsyncDisposable
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
     }
 
-    private static async Task<Route?> ReadRouteAsync(TcpClient client, CancellationToken cancellationToken)
+    private async Task<Route?> ReadRouteAsync(TcpClient client, CancellationToken cancellationToken)
     {
         if (client.Client.RemoteEndPoint is not IPEndPoint remote) return null;
         var address = remote.Address.MapToIPv6();
@@ -111,8 +114,15 @@ internal sealed class SoulseekIncomingConnections : IAsyncDisposable
         using var reader = new BinaryReader(new MemoryStream(init, writable: false));
         _ = reader.ReadByte();
         var peer = SoulseekWireReader.ReadText(reader);
-        if (SoulseekWireReader.ReadText(reader) != "F" || init.Length - reader.BaseStream.Position != sizeof(uint))
+        var type = SoulseekWireReader.ReadText(reader);
+        if (string.IsNullOrEmpty(peer) || init.Length - reader.BaseStream.Position != sizeof(uint))
             return null;
+        if (type == "P" && _receivePeerSearch is not null)
+        {
+            await _receivePeerSearch(wire, peer, cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+        if (type != "F") return null;
         var transferToken = await SoulseekWireReader.ReadUInt32Async(wire, cancellationToken);
         return new Route(address, peer, transferToken);
     }

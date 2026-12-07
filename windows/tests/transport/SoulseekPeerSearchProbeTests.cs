@@ -21,7 +21,7 @@ public sealed class SoulseekPeerSearchProbeTests
     {
         var frame = Convert.FromHexString(ReferenceReply);
         using var wire = new MemoryStream([.. frame, .. frame]);
-        var reply = await SoulseekPeerSearchProbe.ReadAsync(wire, Peer, Token, default);
+        var reply = await SoulseekPeerSearchProtocol.ReadAsync(wire, Peer, Token, default);
 
         Assert.IsNotNull(reply);
         Assert.AreEqual((long)frame.Length, wire.Position);
@@ -51,9 +51,9 @@ public sealed class SoulseekPeerSearchProbeTests
     {
         var frame = Convert.FromHexString(ReferenceReply);
         using var wire = new MemoryStream([.. frame, .. frame]);
-        Assert.IsNull(await SoulseekPeerSearchProbe.ReadAsync(wire, expectedPeer, expectedToken, default));
+        Assert.IsNull(await SoulseekPeerSearchProtocol.ReadAsync(wire, expectedPeer, expectedToken, default));
         Assert.AreEqual((long)frame.Length, wire.Position);
-        Assert.IsNotNull(await SoulseekPeerSearchProbe.ReadAsync(wire, Peer, Token, default));
+        Assert.IsNotNull(await SoulseekPeerSearchProtocol.ReadAsync(wire, Peer, Token, default));
     }
 
     [TestMethod]
@@ -79,7 +79,7 @@ public sealed class SoulseekPeerSearchProbeTests
             if (obsoleteField) writer.Write(0U);
         }));
 
-        var reply = await SoulseekPeerSearchProbe.ReadAsync(wire, Peer, Token, default);
+        var reply = await SoulseekPeerSearchProtocol.ReadAsync(wire, Peer, Token, default);
 
         Assert.IsNotNull(reply);
         Assert.IsFalse(reply.SlotsAvailable);
@@ -98,7 +98,7 @@ public sealed class SoulseekPeerSearchProbeTests
             WriteFileHeader(writer, 1, "Fixture private.mp3", 99);
             writer.Write(0U);
         }));
-        var reply = await SoulseekPeerSearchProbe.ReadAsync(wire, Peer, Token, default);
+        var reply = await SoulseekPeerSearchProtocol.ReadAsync(wire, Peer, Token, default);
         Assert.IsNotNull(reply);
         Assert.HasCount(0, reply.PublicFiles);
     }
@@ -107,7 +107,7 @@ public sealed class SoulseekPeerSearchProbeTests
     public async Task RejectsAFrameLengthAboveTheCompressedBudgetBeforeReadingItsBody()
     {
         using var wire = new MemoryStream(Convert.FromHexString("01001000"));
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => SoulseekPeerSearchProbe.ReadAsync(wire, Peer, Token, default));
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => SoulseekPeerSearchProtocol.ReadAsync(wire, Peer, Token, default));
         Assert.AreEqual(4L, wire.Position);
     }
 
@@ -117,7 +117,7 @@ public sealed class SoulseekPeerSearchProbeTests
         // A reduced test budget lets us exercise the same guard with the ordinary reference frame.
         using var wire = new MemoryStream(Convert.FromHexString(ReferenceReply));
         var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-            SoulseekPeerSearchProbe.ReadAsync(wire, Peer, Token, default, decodedByteLimit: 64));
+            SoulseekPeerSearchProtocol.ReadAsync(wire, Peer, Token, default, decodedByteLimit: 64));
         StringAssert.Contains(exception.Message, "byte budget");
     }
 
@@ -193,13 +193,13 @@ public sealed class SoulseekPeerSearchProbeTests
             WriteQueue(writer);
             writer.Write((byte)0);
         }));
-        await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => SoulseekPeerSearchProbe.ReadAsync(wire, Peer, Token, default));
+        await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => SoulseekPeerSearchProtocol.ReadAsync(wire, Peer, Token, default));
     }
 
     private static async Task VerifyInvalidAsync(byte[] frame)
     {
         using var wire = new MemoryStream(frame);
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => SoulseekPeerSearchProbe.ReadAsync(wire, Peer, Token, default));
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => SoulseekPeerSearchProtocol.ReadAsync(wire, Peer, Token, default));
     }
 
     private static byte[] Frame(Action<BinaryWriter> writePayload)

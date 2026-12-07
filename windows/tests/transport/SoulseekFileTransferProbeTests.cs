@@ -20,7 +20,7 @@ public sealed class SoulseekFileTransferProbeTests
     public async Task DownloadsTheDecodedSearchResultWithoutExposingAPartialUnderItsFinalName()
     {
         using var search = new MemoryStream(Convert.FromHexString(SoulseekPeerSearchProbeTests.ReferenceReply));
-        var result = await SoulseekPeerSearchProbe.ReadAsync(search, PeerName, 0x12345678, default);
+        var result = await SoulseekPeerSearchProtocol.ReadAsync(search, PeerName, 0x12345678, default);
         Assert.IsNotNull(result);
         var source = result.PublicFiles[0];
         var payload = new byte[(int)source.Size];
