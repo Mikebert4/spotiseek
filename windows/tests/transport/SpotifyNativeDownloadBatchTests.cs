@@ -78,7 +78,7 @@ public sealed class SpotifyNativeDownloadBatchTests
                 peers.Enqueue(source.User);
                 if (Interlocked.Increment(ref started) == 2) bothStarted.TrySetResult();
                 await bothStarted.Task.WaitAsync(token);
-                return SoulseekFileReceipt.Downloaded;
+                return SpotifyDownloadFileStatus.Downloaded;
             });
         var primary = Source(Track, "primary", 42);
         var backup = Source(Track, "backup");
@@ -93,7 +93,7 @@ public sealed class SpotifyNativeDownloadBatchTests
 
         CollectionAssert.AreEquivalent(new[] { "primary", "backup" },
             peers.Select(peer => peer?.ToLowerInvariant()).ToArray());
-        Assert.IsTrue(results.All(result => result.Attempts == 1 && result.Receipt == SoulseekFileReceipt.Downloaded));
+        Assert.IsTrue(results.All(result => result.Attempts == 1 && result.Receipt == SpotifyDownloadFileStatus.Downloaded));
         Assert.AreEqual(0, broker.CallCount, "The second job should choose an available cached candidate.");
     }
 
@@ -120,7 +120,7 @@ public sealed class SpotifyNativeDownloadBatchTests
                     firstStarted.TrySetResult();
                     await firstCanFinish.Task.WaitAsync(token);
                 }
-                return SoulseekFileReceipt.Downloaded;
+                return SpotifyDownloadFileStatus.Downloaded;
             });
         var first = fixture.Item(Track, [peer]);
         var firstRun = batch.RunAsync([first], 1, cancellationToken: fixture.Deadline);
@@ -131,11 +131,11 @@ public sealed class SpotifyNativeDownloadBatchTests
             var secondRun = batch.RunAsync([second], 1, cancellationToken: fixture.Deadline);
             await fallbackStarted.Task.WaitAsync(fixture.Deadline);
             firstCanFinish.SetResult();
-            Assert.AreEqual(SoulseekFileReceipt.Downloaded, (await firstRun)[0].Receipt);
+            Assert.AreEqual(SpotifyDownloadFileStatus.Downloaded, (await firstRun)[0].Receipt);
             fallbackCanFinish.SetResult();
 
             var secondResult = (await secondRun)[0];
-            Assert.AreEqual(SoulseekFileReceipt.Downloaded, secondResult.Receipt);
+            Assert.AreEqual(SpotifyDownloadFileStatus.Downloaded, secondResult.Receipt);
             Assert.AreEqual(1, secondResult.Attempts);
             Assert.AreEqual(peer, secondResult.Search?.SelectedSource);
         }
@@ -172,7 +172,7 @@ public sealed class SpotifyNativeDownloadBatchTests
                 report(1);
                 started.SetResult(budget);
                 await release.Task.WaitAsync(token);
-                return SoulseekFileReceipt.Downloaded;
+                return SpotifyDownloadFileStatus.Downloaded;
             }, timing, clock);
         var quickTrack = Track with { Title = "Angel" };
         var queuedTrack = Track with { Title = "Inertia Creeps" };
@@ -199,7 +199,7 @@ public sealed class SpotifyNativeDownloadBatchTests
         releaseSlow.SetResult();
         var result = await run;
         Assert.HasCount(3, result);
-        Assert.IsTrue(result.All(item => item.Receipt == SoulseekFileReceipt.Downloaded));
+        Assert.IsTrue(result.All(item => item.Receipt == SpotifyDownloadFileStatus.Downloaded));
     }
 
     [TestMethod]

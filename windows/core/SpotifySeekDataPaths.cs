@@ -29,6 +29,7 @@ public sealed class SpotifySeekDataPaths
     public string NativeConnectionSettings => Path.Combine(Root, NativeConnectionSettingsName);
     public string SpotifyToken => Path.Combine(Root, SpotifyTokenName);
     public string NativePreferences => Path.Combine(Root, NativePreferencesName);
+    internal string WorkerLeasePath => Path.Combine(Root, "native-worker.lock");
 
     /// <summary>Lets only one native window own the mutable worker state in this directory.</summary>
     public FileStream AcquireWorkerLease()
@@ -36,7 +37,7 @@ public sealed class SpotifySeekDataPaths
         Directory.CreateDirectory(Root);
         try
         {
-            return new FileStream(Path.Combine(Root, "native-worker.lock"), FileMode.OpenOrCreate,
+            return new FileStream(WorkerLeasePath, FileMode.OpenOrCreate,
                 FileAccess.ReadWrite, FileShare.None);
         }
         catch (IOException exception) when ((exception.HResult & 0xffff) == 32)

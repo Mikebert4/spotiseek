@@ -37,7 +37,7 @@ public sealed class SoulseekFileTransferProbeTests
         Assert.HasCount(1, Directory.GetFiles(fixture.Root, "*.partial"));
 
         await wire.WriteAsync(payload.AsMemory(70001), fixture.Deadline);
-        Assert.AreEqual(SoulseekFileReceipt.Downloaded, await fixture.Download);
+        Assert.AreEqual(SpotifyDownloadFileStatus.Downloaded, await fixture.Download);
         CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
         Assert.AreEqual((long)payload.Length, fixture.Progress[^1]);
         Assert.IsTrue(fixture.Progress.Zip(fixture.Progress.Skip(1)).All(pair => pair.First < pair.Second));
@@ -166,7 +166,7 @@ public sealed class SoulseekFileTransferProbeTests
         await File.WriteAllBytesAsync(fixture.Destination, existing, fixture.Deadline);
         await wire.WriteAsync(new byte[] { 5, 6, 7, 8 }, fixture.Deadline);
 
-        Assert.AreEqual(SoulseekFileReceipt.Exists, await fixture.Download);
+        Assert.AreEqual(SpotifyDownloadFileStatus.Exists, await fixture.Download);
         CollectionAssert.AreEqual(existing, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
         CollectionAssert.AreEqual(new[] { fixture.Destination }, Directory.GetFiles(fixture.Root));
     }
@@ -178,7 +178,7 @@ public sealed class SoulseekFileTransferProbeTests
         var existing = new byte[] { 71, 72 };
         await File.WriteAllBytesAsync(fixture.Destination, existing, fixture.Deadline);
         fixture.StartDownload(SmallSource);
-        Assert.AreEqual(SoulseekFileReceipt.Exists, await fixture.Download);
+        Assert.AreEqual(SpotifyDownloadFileStatus.Exists, await fixture.Download);
         Assert.IsFalse(fixture.ControlListener.Pending());
         CollectionAssert.AreEqual(existing, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
     }
@@ -652,7 +652,7 @@ public sealed class SoulseekFileTransferProbeTests
         var result = (await run)[0];
 
         Assert.AreEqual(2, result.Attempts);
-        Assert.AreEqual(SoulseekFileReceipt.Downloaded, result.Receipt);
+        Assert.AreEqual(SpotifyDownloadFileStatus.Downloaded, result.Receipt);
         Assert.AreEqual(replacement, result.Search?.SelectedSource?.User);
         CollectionAssert.AreEqual(new[] { PeerName, replacement }, peers);
         CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(first.Destination, first.Deadline));
@@ -692,7 +692,7 @@ public sealed class SoulseekFileTransferProbeTests
         private readonly SoulseekIncomingConnections? _sharedListener;
         private NetworkStream? _peerControl;
         private TcpClient? _peerFile;
-        private Task<SoulseekFileReceipt>? _download;
+        private Task<SpotifyDownloadFileStatus>? _download;
 
         public string Root { get; } = Directory.CreateTempSubdirectory("spotifyseek-file-probe-").FullName;
         public string Destination => Path.Combine(Root, Title);
@@ -701,7 +701,7 @@ public sealed class SoulseekFileTransferProbeTests
         public NetworkStream ControlWire => _peerControl!;
         public CancellationTokenSource Stop { get; }
         public CancellationToken Deadline => _deadline.Token;
-        public Task<SoulseekFileReceipt> Download => _download ?? throw new InvalidOperationException("The fixture transfer has not started.");
+        public Task<SpotifyDownloadFileStatus> Download => _download ?? throw new InvalidOperationException("The fixture transfer has not started.");
         public List<long> Progress { get; } = new();
 
         public TransferFixture(string peerName = PeerName, SoulseekIncomingConnections? sharedListener = null)
@@ -725,7 +725,7 @@ public sealed class SoulseekFileTransferProbeTests
                 }, Stop.Token, rendezvous, _sharedListener, budget);
         }
 
-        public Task<SoulseekFileReceipt> RunBatchAttemptAsync(
+        public Task<SpotifyDownloadFileStatus> RunBatchAttemptAsync(
             string destination, SoulseekTransferBudget budget, Action<long> report, CancellationToken cancellationToken)
         {
             _download = SoulseekFileTransferProbe.DownloadAsync((IPEndPoint)ControlListener.LocalEndpoint,

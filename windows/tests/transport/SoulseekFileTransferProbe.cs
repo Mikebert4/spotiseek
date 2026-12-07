@@ -13,7 +13,7 @@ internal static class SoulseekFileTransferProbe
     private const uint QueueUpload = 43;
     private const ulong MaximumFixtureBytes = 16 * 1024 * 1024;
 
-    public static async Task<SoulseekFileReceipt> DownloadAsync(
+    public static async Task<SpotifyDownloadFileStatus> DownloadAsync(
         IPEndPoint peerEndpoint, TcpListener? fileListener, string localUser,
         string expectedPeer, SoulseekPeerFile source, string destination, Action<long>? progress,
         CancellationToken cancellationToken, SoulseekTestRendezvous? rendezvous = null,
@@ -29,15 +29,15 @@ internal static class SoulseekFileTransferProbe
             throw new ArgumentOutOfRangeException(nameof(source), "The file exceeds the fixture size budget.");
         cancellationToken.ThrowIfCancellationRequested();
         var destinationPath = GetFixtureDestination(destination);
-        if (SoulseekFileReceiver.ExistingDestination(destinationPath))
-            return SoulseekFileReceipt.Exists;
+        if (SpotifySongFilePublisher.ExistingDestination(destinationPath))
+            return SpotifyDownloadFileStatus.Exists;
 
         var transferBudget = budget ?? new SoulseekTransferBudget();
         return budgetAlreadyActive
             ? await TransferAsync(cancellationToken)
             : await transferBudget.RunAttemptAsync(TransferAsync, cancellationToken);
 
-        async Task<SoulseekFileReceipt> TransferAsync(CancellationToken attemptToken)
+        async Task<SpotifyDownloadFileStatus> TransferAsync(CancellationToken attemptToken)
         {
             using var controlClient = await ConnectControlAsync(
                 peerEndpoint, ownedFileListener, localUser, expectedPeer, rendezvous, sharedListener, attemptToken);

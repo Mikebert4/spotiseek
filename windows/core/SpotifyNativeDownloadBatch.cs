@@ -4,10 +4,12 @@ using System.Net.Sockets;
 namespace SpotifySeek.Native.Core;
 
 internal sealed record SpotifyNativeDownloadItem(
-    SpotifyTrackSearchRequest Search, Func<SoulseekTrackSource, string> ResolveDestination);
+    SpotifyTrackSearchRequest Search, Func<SoulseekTrackSource, string>? ResolveDestination = null,
+    SpotifyNativeDownloadIdentity? Identity = null);
 
 internal sealed record SpotifyNativeDownloadResult(
-    SoulseekFileReceipt? Receipt, int Attempts, SpotifyTrackSearchOutcome? Search, SpotifyTrackSearchError? Error);
+    SpotifyDownloadFileStatus? Receipt, int Attempts, SpotifyTrackSearchOutcome? Search, SpotifyTrackSearchError? Error,
+    string? Path = null);
 
 internal sealed record SpotifyNativeDownloadProgress(
     int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer);
@@ -26,13 +28,13 @@ internal sealed class SoulseekPeerTransferException(SoulseekPeerFailure reason, 
 
 // The batch owns the attempt deadline. The transport records received bytes on the active budget
 // and returns only after it has released the attempt's sockets and any owned partial.
-internal delegate Task<SoulseekFileReceipt> SoulseekDownloadAttempt(
+internal delegate Task<SpotifyDownloadFileStatus> SoulseekDownloadAttempt(
     SoulseekTrackSource source, string destination, SoulseekTransferBudget budget,
     Action<long> progress, CancellationToken cancellationToken);
 
 internal sealed class SpotifyNativeDownloadBatch(
     SpotifyTrackSearchCoordinator search, SoulseekDownloadAttempt download,
-    SoulseekTransferTiming? timing = null, TimeProvider? timeProvider = null)
+    SoulseekTransferTiming? timing = null, TimeProvider? timeProvider = null, SpotifyNativeDownloadHistory? history = null)
 {
     private const int MaximumAttempts = 4;
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _reservedSources = new(StringComparer.OrdinalIgnoreCase);
@@ -81,7 +83,7 @@ internal sealed class SpotifyNativeDownloadBatch(
                 }
                 try
                 {
-                    results[index] = await RunItemAsync(items[index], budget, Report, token).ConfigureAwait(false);
+                    results[index] = await RunWithHistoryAsync(items[index], budget, Report, token).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -103,6 +105,47 @@ internal sealed class SpotifyNativeDownloadBatch(
             stopTail.Cancel();
             await watch.ConfigureAwait(false);
         }
+    }
+
+    private Task<SpotifyNativeDownloadResult> RunWithHistoryAsync(
+        SpotifyNativeDownloadItem item, SoulseekTransferBudget budget, Action<SpotifyNativeDownloadProgress> report,
+        CancellationToken cancellationToken)
+    {
+        if (item.Identity is not { } identity) return RunItemAsync(item, budget, report, cancellationToken);
+        var store = history ?? throw new InvalidOperationException("A library download requires an owned history store.");
+        var preference = item.Search.PreferredFormat;
+        return store.WithTrackAsync(identity.Uri, preference, async () =>
+        {
+            SpotifyDownloadReuseResult? reused;
+            try { reused = await store.ReuseAsync(identity, item.Search, cancellationToken).ConfigureAwait(false); }
+            catch (SpotifyRejectedDownloadException error)
+            {
+                return new SpotifyNativeDownloadResult(null, 0, null, new("WRONG_VERSION_PRESENT", error.Message));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return new SpotifyNativeDownloadResult(null, 0, null, new("FILE_ERROR", error.Message));
+            }
+            if (reused is not null) return new(reused.Status, 0, null, null, reused.Path);
+
+            var completed = await RunItemAsync(item, budget, report, cancellationToken).ConfigureAwait(false);
+            if (completed.Path is not { } destination || completed.Receipt is not { } status) return completed;
+            try
+            {
+                var match = status == SpotifyDownloadFileStatus.Downloaded ? completed.Search : null;
+                await store.RecordCompletedAsync(identity.Uri, preference, destination, match?.SelectedSource,
+                    match?.Match, status == SpotifyDownloadFileStatus.Exists ? item.Search : null).ConfigureAwait(false);
+                return completed;
+            }
+            catch (SpotifyRejectedDownloadException error)
+            {
+                return completed with { Receipt = null, Error = new("WRONG_VERSION_PRESENT", error.Message) };
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return completed with { Error = new("HISTORY_ERROR", error.Message) };
+            }
+        }, cancellationToken);
     }
 
     private async Task<SpotifyNativeDownloadResult> RunItemAsync(
@@ -181,14 +224,17 @@ internal sealed class SpotifyNativeDownloadBatch(
             var attemptStarted = false;
             try
             {
-                var destination = item.ResolveDestination(source);
-                if (SoulseekFileReceiver.ExistingDestination(destination))
-                    return new(SoulseekFileReceipt.Exists, attempts, found, null);
+                var destination = item.Identity is { } identity
+                    ? Path.Combine(identity.Directory, SpotifyNativeDownloadHistory.SongFileName(
+                        original.Track, source.FileType ?? Path.GetExtension(source.File) ?? original.PreferredFormat))
+                    : (item.ResolveDestination ?? throw new InvalidOperationException("No download destination is configured."))(source);
+                if (SpotifySongFilePublisher.ExistingDestination(destination))
+                    return new(SpotifyDownloadFileStatus.Exists, attempts, found, null, destination);
                 attempts++;
                 attemptStarted = true;
                 var receipt = await budget.RunAttemptAsync(token => download(source, destination, budget,
                     _ => report(new(attempts, null, budget.Status)), token), cancellationToken).ConfigureAwait(false);
-                return new(receipt, attempts, found, null);
+                return new(receipt, attempts, found, null, destination);
             }
             catch (Exception error) when (attemptStarted && PeerFailure(error) is not null)
             {

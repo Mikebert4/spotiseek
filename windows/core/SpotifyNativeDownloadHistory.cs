@@ -1,0 +1,369 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
+namespace SpotifySeek.Native.Core;
+
+internal sealed record SpotifyNativeDownloadIdentity(string Uri, string Directory, string ExistingAction = "copy");
+internal sealed record SpotifyDownloadReuseResult(string Path, SpotifyDownloadFileStatus Status);
+
+internal sealed class SpotifyRejectedDownloadException()
+    : IOException("A previously rejected version is in this folder. Preserve it before trying another source.");
+
+// The native app and its supervised worker share the version 1 history format.
+// A history owner holds the same data-root lease the native window uses before starting Node.
+internal sealed class SpotifyNativeDownloadHistory : IDisposable
+{
+    private static readonly string[] Formats = [".mp3", ".flac", ".m4a", ".aiff"];
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    private readonly SemaphoreSlim _stateGate = new(1, 1);
+    private readonly Dictionary<string, TrackLock> _trackLocks = new(StringComparer.Ordinal);
+    private readonly string _filename;
+    private readonly FileStream _lease;
+    private readonly JsonObject _document;
+    private readonly JsonObject _tracks;
+
+    private SpotifyNativeDownloadHistory(string filename, FileStream lease, JsonObject document, JsonObject tracks)
+    {
+        _filename = filename;
+        _lease = lease;
+        _document = document;
+        _tracks = tracks;
+    }
+
+    public static SpotifyNativeDownloadHistory Open(SpotifySeekDataPaths paths) =>
+        OpenOwned(paths, paths.AcquireWorkerLease());
+
+    // Transfer the window's lease after stopping its worker. The history then owns the lease until disposal.
+    public static SpotifyNativeDownloadHistory TakeWindowLease(SpotifySeekDataPaths paths, ref FileStream? windowLease)
+    {
+        if (windowLease is not { CanRead: true, CanWrite: true } lease || !SamePath(lease.Name, paths.WorkerLeasePath))
+            throw new InvalidOperationException("The window must own this data directory before switching the history writer.");
+        windowLease = null;
+        return OpenOwned(paths, lease);
+    }
+
+    private static SpotifyNativeDownloadHistory OpenOwned(SpotifySeekDataPaths paths, FileStream lease)
+    {
+        try
+        {
+            JsonObject document;
+            try
+            {
+                using var stream = File.OpenRead(paths.DownloadHistory);
+                document = JsonNode.Parse(stream) as JsonObject ?? throw Unreadable();
+            }
+            catch (FileNotFoundException) { document = new JsonObject { ["version"] = 1, ["tracks"] = new JsonObject() }; }
+            if (Value<int>(document, "version") != 1 || document["tracks"] is not JsonObject tracks ||
+                tracks.Any(entry => entry.Value is not JsonArray))
+                throw Unreadable();
+            return new(paths.DownloadHistory, lease, document, tracks);
+        }
+        catch (Exception error) when (error is JsonException or ArgumentException)
+        {
+            lease.Dispose();
+            throw Unreadable(error);
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    public async Task<T> WithTrackAsync<T>(string uri, string preference, Func<Task<T>> work, CancellationToken cancellationToken)
+    {
+        var key = Key(uri, preference);
+        TrackLock entry;
+        lock (_trackLocks)
+        {
+            if (!_trackLocks.TryGetValue(key, out entry!)) _trackLocks.Add(key, entry = new TrackLock());
+            entry.Users++;
+        }
+        var ownsLock = false;
+        try
+        {
+            await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            ownsLock = true;
+            return await work().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (ownsLock) entry.Gate.Release();
+            lock (_trackLocks)
+            {
+                if (--entry.Users == 0)
+                {
+                    _trackLocks.Remove(key);
+                    entry.Gate.Dispose();
+                }
+            }
+        }
+    }
+
+    public async Task<SpotifyDownloadReuseResult?> ReuseAsync(
+        SpotifyNativeDownloadIdentity identity, SpotifyTrackSearchRequest request, CancellationToken cancellationToken)
+    {
+        var key = Key(identity.Uri, request.PreferredFormat);
+        if (!Path.IsPathFullyQualified(identity.Directory))
+            throw new ArgumentException("The playlist directory must be absolute.", nameof(identity));
+        if (identity.ExistingAction is not ("copy" or "skip" or "download"))
+            throw new ArgumentException("The existing-file action is invalid.", nameof(identity));
+        var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(identity.Directory));
+        Directory.CreateDirectory(directory);
+        var records = await ReadRecordsAsync(key, cancellationToken).ConfigureAwait(false);
+        var preferredFormats = new[] { request.PreferredFormat }.Concat(Formats).Distinct(StringComparer.Ordinal);
+        var existing = records.Select(RecordPath).OfType<string>()
+            .Where(path => SamePath(Path.GetDirectoryName(path), directory))
+            .Concat(preferredFormats.Select(format => Path.Combine(directory, SongFileName(request.Track, format))))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in existing)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var file = TryOpen(path);
+            if (file is null) continue;
+            var stamp = FileStamp.Read(file);
+            CheckLocalRejection(path, stamp, records, request.Feedback);
+            await RecordAsync(key, path, stamp, null, null, cancellationToken).ConfigureAwait(false);
+            return new(path, SpotifyDownloadFileStatus.Exists);
+        }
+
+        if (identity.ExistingAction == "download") return null;
+        foreach (var record in records)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var sourcePath = RecordPath(record);
+            if (sourcePath is null || Rejected(record, request.Feedback)) continue;
+            using var source = TryOpen(sourcePath);
+            if (source is null) continue;
+            var sourceStamp = FileStamp.Read(source);
+            if (!sourceStamp.Matches(record)) continue;
+            if (identity.ExistingAction == "skip")
+                return new(sourcePath, SpotifyDownloadFileStatus.ExistsElsewhere);
+
+            var destination = Path.Combine(directory, Path.GetFileName(sourcePath));
+            var result = await SpotifySongFilePublisher.PublishAsync(destination, async (output, token) =>
+            {
+                await source.CopyToAsync(output, token).ConfigureAwait(false);
+                if (output.Length != sourceStamp.Size || FileStamp.Read(source) != sourceStamp)
+                    throw new IOException("The known source changed while it was being copied.");
+            }, cancellationToken).ConfigureAwait(false);
+            using var file = File.Open(destination, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var copied = result == SpotifyDownloadFileStatus.Downloaded;
+            var destinationStamp = FileStamp.Read(file);
+            if (!copied) CheckLocalRejection(destination, destinationStamp, records, request.Feedback);
+            await RecordAsync(key, destination, destinationStamp, copied ? record["source"] : null,
+                copied ? record["match"] : null, CancellationToken.None).ConfigureAwait(false);
+            return new(destination, copied ? SpotifyDownloadFileStatus.Copied : SpotifyDownloadFileStatus.Exists);
+        }
+        return null;
+    }
+
+    public async Task RecordCompletedAsync(string uri, string preference, string path,
+        SoulseekTrackSource? source, TrackMatchScore? match, SpotifyTrackSearchRequest? existing = null)
+    {
+        var sourceInfo = source is null ? null : JsonSerializer.SerializeToNode(new
+        {
+            source.User, source.File, source.Size, Duration = source.DurationSeconds, source.SlotsAvailable,
+            source.Speed, source.Bitrate, source.FileType
+        }, JsonOptions);
+        var matchInfo = match is null ? null : JsonSerializer.SerializeToNode(new
+        {
+            match.Score, File = match.Source.File, match.Reason
+        }, JsonOptions);
+        using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var key = Key(uri, preference);
+        var stamp = FileStamp.Read(file);
+        if (existing is not null)
+            CheckLocalRejection(file.Name, stamp, await ReadRecordsAsync(key, CancellationToken.None).ConfigureAwait(false),
+                existing.Feedback);
+        await RecordAsync(key, file.Name, stamp, sourceInfo, matchInfo, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private async Task<JsonObject[]> ReadRecordsAsync(string key, CancellationToken cancellationToken)
+    {
+        await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { return Records(key).Select(record => (JsonObject)record.DeepClone()).ToArray(); }
+        finally { _stateGate.Release(); }
+    }
+
+    private async Task RecordAsync(string key, string path, FileStamp stamp, JsonNode? source, JsonNode? match,
+        CancellationToken cancellationToken)
+    {
+        if (stamp.Size <= 0) throw new IOException("An empty file cannot be recorded as complete.");
+        await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var previous = _tracks[key];
+            var records = previous as JsonArray ?? new JsonArray();
+            var known = records.OfType<JsonObject>().FirstOrDefault(record => SamePath(RecordPath(record), path));
+            var updated = known?.DeepClone() as JsonObject ?? new JsonObject();
+            if (known is not null && !stamp.Matches(known))
+            {
+                updated.Remove("source");
+                updated.Remove("match");
+            }
+            if (source is not null) updated["source"] = source.DeepClone();
+            if (match is not null) updated["match"] = match.DeepClone();
+            updated["path"] = path;
+            updated["size"] = stamp.Size;
+            updated["mtimeMs"] = stamp.ModifiedMilliseconds;
+            updated["completedAt"] = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",
+                System.Globalization.CultureInfo.InvariantCulture);
+            updated["rejected"] = false;
+            var next = new JsonArray(records.Where(record => record is not JsonObject row || !SamePath(RecordPath(row), path))
+                .Select(record => record?.DeepClone()).ToArray());
+            next.Add(updated);
+            _tracks[key] = next;
+            try { await SaveAsync(cancellationToken).ConfigureAwait(false); }
+            catch
+            {
+                if (previous is null) _tracks.Remove(key);
+                else _tracks[key] = previous;
+                throw;
+            }
+        }
+        finally { _stateGate.Release(); }
+    }
+
+    private async Task SaveAsync(CancellationToken cancellationToken)
+    {
+        var temporary = _filename + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var ownsTemporary = false;
+        try
+        {
+            await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                4096, FileOptions.Asynchronous))
+            {
+                ownsTemporary = true;
+                await JsonSerializer.SerializeAsync(stream, _document, JsonOptions, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporary, _filename, overwrite: true);
+            ownsTemporary = false;
+        }
+        finally
+        {
+            if (ownsTemporary) File.Delete(temporary);
+        }
+    }
+
+    private IEnumerable<JsonObject> Records(string key) =>
+        _tracks[key] is JsonArray records ? records.OfType<JsonObject>() : [];
+
+    private static string Key(string uri, string preference)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(uri);
+        if (!Formats.Contains(preference, StringComparer.Ordinal))
+            throw new ArgumentException("The audio format is unsupported.", nameof(preference));
+        return $"{uri}|{preference}";
+    }
+
+    internal static string SongFileName(SpotifyTrackMetadata track, string format)
+    {
+        if (!Formats.Contains(format, StringComparer.Ordinal))
+            throw new ArgumentException("The audio format is unsupported.", nameof(format));
+        var safe = Regex.Replace($"{track.Artist} - {track.Title}", "[<>:\"/\\\\|?*\\x00-\\x1f]", "_");
+        safe = Regex.Replace(safe, @"\s+", " ").Trim();
+        if (safe.Length > 120) safe = safe[..(char.IsHighSurrogate(safe[119]) ? 119 : 120)];
+        safe = safe.TrimEnd('.', ' ');
+        if (safe.Length == 0) safe = "Untitled";
+        if (Regex.IsMatch(safe, @"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            safe = ("_" + safe)[..Math.Min(safe.Length + 1, 120)].TrimEnd('.', ' ');
+        return safe + format;
+    }
+
+    private static FileStream? TryOpen(string path)
+    {
+        try
+        {
+            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            try
+            {
+                if (stream.Length > 0) return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+            stream.Dispose();
+            return null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private static string? RecordPath(JsonObject record)
+    {
+        var path = Text(record, "path");
+        if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || path.StartsWith(@"\\.\", StringComparison.Ordinal))
+            return null;
+        try
+        {
+            var fullPath = Path.GetFullPath(path);
+            var name = Path.GetFileName(fullPath);
+            return string.IsNullOrEmpty(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                !Formats.Contains(Path.GetExtension(name), StringComparer.OrdinalIgnoreCase) ? null : fullPath;
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or NotSupportedException) { return null; }
+    }
+
+    private static bool SamePath(string? left, string? right) =>
+        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+
+    private static void CheckLocalRejection(string path, FileStamp stamp, IEnumerable<JsonObject> records,
+        TrackMatchFeedback? feedback)
+    {
+        if (records.Any(record => SamePath(RecordPath(record), path) && stamp.Matches(record) && Rejected(record, feedback)))
+            throw new SpotifyRejectedDownloadException();
+    }
+
+    private static bool Rejected(JsonObject record, TrackMatchFeedback? feedback)
+    {
+        if (Value<bool>(record, "rejected") == true) return true;
+        if (feedback?.Rejected is not { Count: > 0 } rejected || record["source"] is not JsonObject source) return false;
+        var candidate = new SoulseekTrackSource(Text(source, "user"), Text(source, "file"),
+            Value<double>(source, "size") ?? 0, Value<double>(source, "duration"));
+        return rejected.Any(item => item.Key == SpotifyTrackMatcher.SourceKey(candidate) ||
+            item.Signature == SpotifyTrackMatcher.Signature(candidate));
+    }
+
+    private static string? Text(JsonObject json, string key) =>
+        json[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    private static T? Value<T>(JsonObject json, string key) where T : struct =>
+        json[key] is JsonValue value && value.TryGetValue<T>(out var number) ? number : null;
+
+    private static InvalidDataException Unreadable(Exception? inner = null) =>
+        new("The download history is unreadable and has been left in place.", inner);
+
+    public void Dispose()
+    {
+        _stateGate.Dispose();
+        _lease.Dispose();
+    }
+
+    private sealed class TrackLock
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        public int Users { get; set; }
+    }
+
+    private readonly record struct FileStamp(long Size, double ModifiedMilliseconds)
+    {
+        public static FileStamp Read(FileStream file)
+        {
+            var ticks = File.GetLastWriteTimeUtc(file.SafeFileHandle).Ticks - DateTime.UnixEpoch.Ticks;
+            var (seconds, remainder) = Math.DivRem(ticks, TimeSpan.TicksPerSecond);
+            if (remainder < 0) (seconds, remainder) = (seconds - 1, remainder + TimeSpan.TicksPerSecond);
+            return new(file.Length, seconds * 1_000d + remainder / (double)TimeSpan.TicksPerMillisecond);
+        }
+
+        public bool Matches(JsonObject record) =>
+            Size == Value<long>(record, "size") && ModifiedMilliseconds == Value<double>(record, "mtimeMs");
+    }
+}
