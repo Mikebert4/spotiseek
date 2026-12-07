@@ -6,7 +6,7 @@ namespace SpotifySeek.Native.Core;
 internal static class SpotifySeekJsonState
 {
     public static async Task WriteAsync(string filename, JsonObject document, JsonSerializerOptions options,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Action<Action>? commit = null)
     {
         var temporary = filename + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var ownsTemporary = false;
@@ -20,9 +20,15 @@ internal static class SpotifySeekJsonState
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
             }
-            cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporary, filename, overwrite: true);
-            ownsTemporary = false;
+            if (commit is not null) commit(Replace);
+            else Replace();
+
+            void Replace()
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(temporary, filename, overwrite: true);
+                ownsTemporary = false;
+            }
         }
         finally
         {

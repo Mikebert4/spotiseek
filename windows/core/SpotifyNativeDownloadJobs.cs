@@ -13,6 +13,7 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
     private readonly object _gate = new();
     private readonly LinkedList<Job> _jobs = new();
     private readonly Queue<(Job Job, long Timestamp)> _finishedJobs = new();
+    private readonly List<Task> _skipWrites = [];
     private Task? _shutdown;
 
     public SpotifyWorkerJobSnapshot Start(
@@ -29,6 +30,27 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
     }
 
     public IReadOnlyList<SpotifyWorkerMatchReview> ReadReviews() => batch.MatchReviews.ReadSnapshots();
+
+    public SpotifyWorkerSkipSnapshot ReadSkippedSongs() => batch.SkippedSongs.Read();
+
+    public Task<SpotifyWorkerSkipSnapshot> SetSkippedAsync(SpotifyPlaylistTrack track, bool skipped,
+        CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
+            var update = batch.SkippedSongs.SetAsync(track.Uri, track.Artist, track.Title, skipped, cancellationToken);
+            _skipWrites.RemoveAll(task => task.IsCompleted);
+            _skipWrites.Add(WaitForSkipWriteAsync(update));
+            return update;
+        }
+    }
+
+    private static async Task WaitForSkipWriteAsync(Task update)
+    {
+        try { await update.ConfigureAwait(false); }
+        catch (Exception) { } // The original operation reports its outcome to the caller.
+    }
 
     public SpotifyWorkerJobSnapshot ApproveReview(string reviewId, string candidateId)
     {
@@ -48,6 +70,8 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
                 throw new InvalidOperationException("This song is already being checked.");
             var review = batch.MatchReviews.Read(decision.ReviewId)
                 ?? throw new InvalidOperationException("This review has already been handled.");
+            if (batch.SkippedSongs.Contains(review.Track.Uri))
+                throw new InvalidOperationException("Unskip this song before reviewing it.");
             if (decision.CandidateId is { } candidate && !review.Candidates.Any(item => item.Id == candidate))
                 throw new ArgumentException("Choose one of the saved suggestions.", nameof(decision));
             var playlist = new SpotifyPlaylist(review.PlaylistId, review.PlaylistName, string.Empty, false, null);
@@ -149,7 +173,10 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
         {
             if (job.State != "running" || job.Finished[index]) return;
             var row = job.Rows[index];
-            if (progress.Transfer is { } transfer)
+            if (row.State == "skipping") return;
+            if (progress.Skipping)
+                job.Rows[index] = row with { State = "skipping", Percent = null, Message = "Stopping this song." };
+            else if (progress.Transfer is { } transfer)
             {
                 var percent = progress.ExpectedBytes is > 0 and < double.PositiveInfinity
                     ? (int)Math.Clamp(100d * transfer.ReceivedBytes / progress.ExpectedBytes.Value, 0, 99)
@@ -183,6 +210,7 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
                 SpotifyDownloadFileStatus.Downloaded => ("complete", (int?)100, result.Error?.Message ?? string.Empty),
                 SpotifyDownloadFileStatus.Exists => ("exists", (int?)100, result.Error?.Message ?? string.Empty),
                 SpotifyDownloadFileStatus.Copied => ("copied", (int?)100, result.Error?.Message ?? string.Empty),
+                SpotifyDownloadFileStatus.Skipped => ("skipped", null, "Saved choice: this song will be skipped."),
                 SpotifyDownloadFileStatus.ExistsElsewhere => ("exists_elsewhere", null, "Kept in its existing folder."),
                 _ when result.Error?.Code == "MATCH_REVIEW"
                     => ("needs_review", null, "A possible match needs checking."),
@@ -216,7 +244,7 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
             if (_shutdown is not null) return new(_shutdown);
             var jobs = _jobs.Where(job => job.IsActive).ToArray();
             foreach (var job in jobs) job.RequestCancellation();
-            _shutdown = Task.WhenAll(jobs.Select(job => job.Completion));
+            _shutdown = Task.WhenAll(jobs.Select(job => job.Completion).Concat(_skipWrites));
             return new(_shutdown);
         }
     }

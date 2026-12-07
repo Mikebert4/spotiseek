@@ -617,7 +617,7 @@ public sealed class SoulseekFileTransferProbeTests
         var peers = new List<string?>();
         var broker = new ScriptedBroker();
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
-            (source, destination, budget, report, token, partials) =>
+            (source, destination, budget, report, token, partials, _) =>
             {
                 peers.Add(source.User);
                 var fixture = source.User == PeerName ? first : second;

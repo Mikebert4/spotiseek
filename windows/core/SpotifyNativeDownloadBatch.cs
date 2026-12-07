@@ -12,7 +12,7 @@ internal sealed record SpotifyNativeDownloadResult(
     string? Path = null, string? ReviewId = null);
 
 internal sealed record SpotifyNativeDownloadProgress(
-    int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer, double? ExpectedBytes = null);
+    int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer, double? ExpectedBytes = null, bool Skipping = false);
 
 internal enum SoulseekPeerFailure
 {
@@ -30,7 +30,7 @@ internal sealed class SoulseekPeerTransferException(SoulseekPeerFailure reason, 
 // and returns only after it has released the attempt's sockets and any owned partial.
 internal delegate Task<SpotifyDownloadFileStatus> SoulseekDownloadAttempt(
     SoulseekTrackSource source, string destination, SoulseekTransferBudget budget,
-    Action<long> progress, CancellationToken cancellationToken, SpotifyPartialFileJournal? partials);
+    Action<long> progress, CancellationToken cancellationToken, SpotifyPartialFileJournal? partials, Action<Action>? commit);
 
 internal sealed class SpotifyNativeDownloadBatch(
     SpotifyTrackSearchCoordinator search, SoulseekDownloadAttempt download,
@@ -38,6 +38,9 @@ internal sealed class SpotifyNativeDownloadBatch(
 {
     public SpotifyNativeMatchReviews MatchReviews => history?.MatchReviews
         ?? throw new InvalidOperationException("Match reviews require an owned history store.");
+
+    public SpotifyNativeSkippedSongs SkippedSongs => history?.SkippedSongs
+        ?? throw new InvalidOperationException("Skipped songs require an owned history store.");
 
     private const int MaximumAttempts = 4;
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _reservedSources = new(StringComparer.OrdinalIgnoreCase);
@@ -114,20 +117,46 @@ internal sealed class SpotifyNativeDownloadBatch(
         }
     }
 
-    private Task<SpotifyNativeDownloadResult> RunWithHistoryAsync(
+    private async Task<SpotifyNativeDownloadResult> RunWithHistoryAsync(
         SpotifyNativeDownloadItem item, SoulseekTransferBudget budget, Action<SpotifyNativeDownloadProgress> report,
         CancellationToken cancellationToken)
     {
-        if (item.Identity is not { } identity) return RunItemAsync(item, budget, report, cancellationToken);
+        if (item.Identity is not { } identity)
+            return await RunItemAsync(item, budget, report, cancellationToken).ConfigureAwait(false);
+
         var store = history ?? throw new InvalidOperationException("A library download requires an owned history store.");
-        var preference = item.Search.PreferredFormat;
-        return store.WithTrackAsync(identity.Uri, preference,
-            () => RunLibraryItemAsync(store, item, identity, budget, report, cancellationToken), cancellationToken);
+        SpotifyNativeSkippedSongs.ActiveSong? activity;
+        try { activity = store.SkippedSongs.TryAdmit(identity.Uri, cancellationToken); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return new(null, 0, null, new("SKIP_LIST_ERROR", "Could not read the saved skip choices."));
+        }
+        if (activity is null) return Skipped();
+
+        await using (activity.ConfigureAwait(false))
+        using (activity.Token.Register(() =>
+        {
+            if (activity.SkipRequested) report(new(0, null, null, Skipping: true));
+        }))
+        {
+            try
+            {
+                return await store.WithTrackAsync(identity.Uri, item.Search.PreferredFormat,
+                    () => RunLibraryItemAsync(store, item, identity, budget, report, activity.Token, activity.Commit),
+                    activity.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (activity.SkipRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return Skipped();
+            }
+        }
+
+        static SpotifyNativeDownloadResult Skipped() => new(SpotifyDownloadFileStatus.Skipped, 0, null, null);
     }
 
     private async Task<SpotifyNativeDownloadResult> RunLibraryItemAsync(SpotifyNativeDownloadHistory historyStore,
         SpotifyNativeDownloadItem item, SpotifyNativeDownloadIdentity identity, SoulseekTransferBudget budget,
-        Action<SpotifyNativeDownloadProgress> report, CancellationToken cancellationToken)
+        Action<SpotifyNativeDownloadProgress> report, CancellationToken cancellationToken, Action<Action> commit)
     {
         SpotifyNativeMatchReviews? reviews = null;
         SoulseekTrackSource? approved = null;
@@ -143,7 +172,7 @@ internal sealed class SpotifyNativeDownloadBatch(
                     approved = pending.Candidates.FirstOrDefault(candidate => candidate.Id == id)?.Source.ToSearchSource();
                     if (approved is null) return Failed("REVIEW_HANDLED", "This suggestion is no longer available.");
                 }
-                else if (!await reviews!.RejectAsync(decision.ReviewId, cancellationToken).ConfigureAwait(false))
+                else if (!await reviews!.RejectAsync(decision.ReviewId, cancellationToken, commit).ConfigureAwait(false))
                     return Failed("REVIEW_HANDLED", "This review has already been handled.");
             }
             if (reviews is not null)
@@ -160,13 +189,13 @@ internal sealed class SpotifyNativeDownloadBatch(
         SpotifyNativeDownloadResult completed;
         try
         {
-            var reused = await historyStore.ReuseAsync(identity, request, cancellationToken).ConfigureAwait(false);
+            var reused = await historyStore.ReuseAsync(identity, request, cancellationToken, commit).ConfigureAwait(false);
             if (reused is not null) completed = new(reused.Status, 0, null, null, reused.Path);
             else
             {
                 var pending = item.Review is null ? reviews?.Find(identity, request.PreferredFormat) : null;
                 completed = pending is null
-                    ? await RunItemAsync(item, budget, report, cancellationToken).ConfigureAwait(false)
+                    ? await RunItemAsync(item, budget, report, cancellationToken, commit).ConfigureAwait(false)
                     : Failed("MATCH_REVIEW", "A possible match needs checking.") with { ReviewId = pending.Id };
                 if (completed.Path is { } destination && completed.Receipt is { } status)
                 {
@@ -192,7 +221,7 @@ internal sealed class SpotifyNativeDownloadBatch(
         {
             if (completed.Error?.Code == "MATCH_REVIEW" && completed.Search is { Candidates.Count: > 0 } result)
             {
-                var id = await reviews.SaveReviewAsync(identity, request, item.Playlist!, result.Candidates, cancellationToken)
+                var id = await reviews.SaveReviewAsync(identity, request, item.Playlist!, result.Candidates, cancellationToken, commit)
                     .ConfigureAwait(false);
                 return completed with { ReviewId = id };
             }
@@ -219,7 +248,7 @@ internal sealed class SpotifyNativeDownloadBatch(
 
     private async Task<SpotifyNativeDownloadResult> RunItemAsync(
         SpotifyNativeDownloadItem item, SoulseekTransferBudget budget,
-        Action<SpotifyNativeDownloadProgress> report, CancellationToken cancellationToken)
+        Action<SpotifyNativeDownloadProgress> report, CancellationToken cancellationToken, Action<Action>? commit = null)
     {
         var original = item.Search;
         var context = original.Context ?? new SpotifyTrackSearchContext();
@@ -305,7 +334,7 @@ internal sealed class SpotifyNativeDownloadBatch(
                 {
                     ReportTransfer();
                     return download(source, destination, budget, _ => ReportTransfer(), token,
-                        item.Identity is null ? null : history?.Partials);
+                        item.Identity is null ? null : history?.Partials, commit);
                 }, cancellationToken).ConfigureAwait(false);
                 return new(receipt, attempts, found, null, destination);
 

@@ -16,7 +16,7 @@ public sealed class SpotifyNativeDownloadJobsTests
         var cleaning = Signal();
         var allowCleanup = Signal();
         var uncertain = new SoulseekTrackSource("review-peer", "Massive Attack - Teardr.mp3", 8, SlotsAvailable: true);
-        var batch = CreateBatch(async (source, path, budget, progress, token, _) =>
+        var batch = CreateBatch(async (source, path, budget, progress, token, _, _) =>
             await SpotifySongFilePublisher.PublishAsync(path, async (stream, stop) =>
             {
                 if (source.User == "held")
@@ -94,7 +94,7 @@ public sealed class SpotifyNativeDownloadJobsTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var received = Signal();
         var publish = Signal();
-        var batch = CreateBatch((_, path, budget, progress, token, _) =>
+        var batch = CreateBatch((_, path, budget, progress, token, _, _) =>
             SpotifySongFilePublisher.PublishAsync(path, async (stream, stop) =>
             {
                 await stream.WriteAsync(new byte[8], stop);
@@ -132,7 +132,7 @@ public sealed class SpotifyNativeDownloadJobsTests
         var bothStarted = Signal();
         var entered = 0;
         var exited = 0;
-        var batch = CreateBatch(async (_, _, _, _, token, _) =>
+        var batch = CreateBatch(async (_, _, _, _, token, _, _) =>
         {
             if (Interlocked.Increment(ref entered) == 2) bothStarted.TrySetResult();
             try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
@@ -167,7 +167,7 @@ public sealed class SpotifyNativeDownloadJobsTests
         using var files = new JobFiles();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var clock = new ManualTransferClock();
-        var batch = CreateBatch((_, _, _, _, _, _) => throw new InvalidOperationException("No transfer expected."));
+        var batch = CreateBatch((_, _, _, _, _, _, _) => throw new InvalidOperationException("No transfer expected."));
         await using var host = new SpotifyNativeDownloadJobs(batch, clock);
         var first = host.Start(Playlist, [files.Track("Missing", null)], 1);
         while (host.Read(first.Id)?.State == "running") await Task.Delay(5, deadline.Token);
@@ -189,7 +189,7 @@ public sealed class SpotifyNativeDownloadJobsTests
     {
         using var files = new JobFiles();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var batch = CreateBatch((_, _, _, _, _, _) => throw new InvalidOperationException("private diagnostic detail"));
+        var batch = CreateBatch((_, _, _, _, _, _, _) => throw new InvalidOperationException("private diagnostic detail"));
         await using var host = new SpotifyNativeDownloadJobs(batch);
         var job = host.Start(Playlist, [files.Track("Fixture", "fixture-peer")], 1);
 

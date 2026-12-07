@@ -23,15 +23,17 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
     private readonly JsonObject _document;
     private readonly JsonObject _tracks;
     private readonly Lazy<SpotifyNativeMatchReviews> _matchReviews;
+    private readonly Lazy<SpotifyNativeSkippedSongs> _skippedSongs;
 
     private SpotifyNativeDownloadHistory(string filename, FileStream lease, JsonObject document, JsonObject tracks,
-        SpotifyPartialFileJournal partials, SpotifyPartialRecovery recovery, string reviewsFilename)
+        SpotifyPartialFileJournal partials, SpotifyPartialRecovery recovery, SpotifySeekDataPaths paths)
     {
         _filename = filename;
         _lease = lease;
         _document = document;
         _tracks = tracks;
-        _matchReviews = new(() => new SpotifyNativeMatchReviews(reviewsFilename));
+        _matchReviews = new(() => new SpotifyNativeMatchReviews(paths.TrackMatches));
+        _skippedSongs = new(() => new SpotifyNativeSkippedSongs(paths.SkippedSongs));
         Partials = partials;
         Recovery = recovery;
     }
@@ -39,6 +41,7 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
     public SpotifyPartialFileJournal Partials { get; }
     public SpotifyPartialRecovery Recovery { get; }
     public SpotifyNativeMatchReviews MatchReviews => _matchReviews.Value;
+    public SpotifyNativeSkippedSongs SkippedSongs => _skippedSongs.Value;
 
     public static SpotifyNativeDownloadHistory Open(SpotifySeekDataPaths paths) =>
         OpenOwned(paths, paths.AcquireWorkerLease());
@@ -67,7 +70,7 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
                 tracks.Any(entry => entry.Value is not JsonArray))
                 throw Unreadable();
             var partials = new SpotifyPartialFileJournal(paths.Root);
-            return new(paths.DownloadHistory, lease, document, tracks, partials, partials.Recover(), paths.TrackMatches);
+            return new(paths.DownloadHistory, lease, document, tracks, partials, partials.Recover(), paths);
         }
         catch (Exception error) when (error is JsonException or ArgumentException)
         {
@@ -112,7 +115,7 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
     }
 
     public async Task<SpotifyDownloadReuseResult?> ReuseAsync(
-        SpotifyNativeDownloadIdentity identity, SpotifyTrackSearchRequest request, CancellationToken cancellationToken)
+        SpotifyNativeDownloadIdentity identity, SpotifyTrackSearchRequest request, CancellationToken cancellationToken, Action<Action>? commit = null)
     {
         var key = Key(identity.Uri, request.PreferredFormat);
         if (!Path.IsPathFullyQualified(identity.Directory))
@@ -157,7 +160,7 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
                 await source.CopyToAsync(output, token).ConfigureAwait(false);
                 if (output.Length != sourceStamp.Size || FileStamp.Read(source) != sourceStamp)
                     throw new IOException("The known source changed while it was being copied.");
-            }, cancellationToken, journal: Partials).ConfigureAwait(false);
+            }, cancellationToken, journal: Partials, commit: commit).ConfigureAwait(false);
             using var file = File.Open(destination, FileMode.Open, FileAccess.Read, FileShare.Read);
             var copied = result == SpotifyDownloadFileStatus.Downloaded;
             var destinationStamp = FileStamp.Read(file);

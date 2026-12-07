@@ -5,6 +5,7 @@ internal enum SpotifyDownloadFileStatus
     Downloaded,
     Exists,
     Copied,
+    Skipped,
     ExistsElsewhere
 }
 
@@ -27,7 +28,8 @@ internal static class SpotifySongFilePublisher
 
     public static async Task<SpotifyDownloadFileStatus> PublishAsync(
         string destination, Func<FileStream, CancellationToken, Task> write,
-        CancellationToken cancellationToken, Action? beforeCommit = null, SpotifyPartialFileJournal? journal = null)
+        CancellationToken cancellationToken, Action? beforeCommit = null, SpotifyPartialFileJournal? journal = null,
+        Action<Action>? commit = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (ExistingDestination(destination)) return SpotifyDownloadFileStatus.Exists;
@@ -51,11 +53,20 @@ internal static class SpotifySongFilePublisher
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
                 beforeCommit?.Invoke();
-                cancellationToken.ThrowIfCancellationRequested();
-                try { WindowsPartialFile.Publish(output.SafeFileHandle, destination); }
+                try
+                {
+                    if (commit is not null) commit(Publish);
+                    else Publish();
+                    return SpotifyDownloadFileStatus.Downloaded;
+                }
                 catch (IOException) when (ExistingDestination(destination)) { return SpotifyDownloadFileStatus.Exists; }
-                published = true;
-                return SpotifyDownloadFileStatus.Downloaded;
+
+                void Publish()
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    WindowsPartialFile.Publish(output.SafeFileHandle, destination);
+                    published = true;
+                }
             }
             finally
             {

@@ -71,7 +71,7 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
     }
 
     public Task<string> SaveReviewAsync(SpotifyNativeDownloadIdentity identity, SpotifyTrackSearchRequest request,
-        SpotifyPlaylist playlist, IReadOnlyList<TrackMatchScore> candidates, CancellationToken token) =>
+        SpotifyPlaylist playlist, IReadOnlyList<TrackMatchScore> candidates, CancellationToken token, Action<Action>? commit = null) =>
         UpdateAsync(document =>
         {
             var reviews = Reviews(document);
@@ -91,9 +91,9 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
                 entry.Candidates
             }, JsonOptions));
             return (entry.Id, true);
-        }, token);
+        }, token, commit);
 
-    public Task<bool> RejectAsync(string id, CancellationToken token) => UpdateAsync(document =>
+    public Task<bool> RejectAsync(string id, CancellationToken token, Action<Action>? commit = null) => UpdateAsync(document =>
     {
         var review = ReadReviews(document).FirstOrDefault(item => item.Id == id);
         if (review is null) return (false, false);
@@ -101,7 +101,7 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
             Remember(document, review.Track.Uri, candidate.Source.ToSearchSource(), "rejected");
         Remove(Reviews(document), id);
         return (true, true);
-    }, token);
+    }, token, commit);
 
     public Task<bool> CompleteApprovalAsync(string reviewId, SoulseekTrackSource? endorsed) => UpdateAsync(document =>
     {
@@ -112,7 +112,7 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
         return (true, true);
     }, CancellationToken.None);
 
-    private async Task<T> UpdateAsync<T>(Func<JsonObject, (T Result, bool Changed)> change, CancellationToken token)
+    private async Task<T> UpdateAsync<T>(Func<JsonObject, (T Result, bool Changed)> change, CancellationToken token, Action<Action>? commit = null)
     {
         await _writer.WaitAsync(token).ConfigureAwait(false);
         try
@@ -121,7 +121,7 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
             var (result, changed) = change(next);
             if (changed)
             {
-                await SpotifySeekJsonState.WriteAsync(filename, next, JsonOptions, token).ConfigureAwait(false);
+                await SpotifySeekJsonState.WriteAsync(filename, next, JsonOptions, token, commit).ConfigureAwait(false);
                 Volatile.Write(ref _document, next);
             }
             return result;

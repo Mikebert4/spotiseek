@@ -7,7 +7,7 @@ internal static class SoulseekFileReceiver
     // The caller has authenticated the transfer and selected the full destination path.
     public static Task<SpotifyDownloadFileStatus> ReceiveAsync(
         Stream wire, long length, string destination, SoulseekTransferBudget budget, Action<long>? progress,
-        CancellationToken cancellationToken, SpotifyPartialFileJournal? journal = null)
+        CancellationToken cancellationToken, SpotifyPartialFileJournal? journal = null, Action<Action>? commit = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(length);
         return SpotifySongFilePublisher.PublishAsync(destination, async (output, token) =>
@@ -28,6 +28,11 @@ internal static class SoulseekFileReceiver
                 budget.RecordProgress(received);
                 progress?.Invoke(received);
             }
-        }, cancellationToken, budget.ThrowIfExpired, journal);
+        }, cancellationToken, commit is null ? budget.ThrowIfExpired : null, journal,
+            commit is null ? null : publish => commit(() =>
+            {
+                budget.ThrowIfExpired();
+                publish();
+            }));
     }
 }

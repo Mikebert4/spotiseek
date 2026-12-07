@@ -224,11 +224,11 @@ public sealed class SpotifyNativeDownloadHistoryTests
         using (var native = SpotifyNativeDownloadHistory.Open(fixture.Paths))
         {
             var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
-                async (_, destination, budget, report, token, partials) =>
+                async (_, destination, budget, report, token, partials, commit) =>
                 {
                     Interlocked.Increment(ref attempts);
                     using var body = new MemoryStream(Fixture.Payload);
-                    return await SoulseekFileReceiver.ReceiveAsync(body, body.Length, destination, budget, report, token, partials);
+                    return await SoulseekFileReceiver.ReceiveAsync(body, body.Length, destination, budget, report, token, partials, commit);
                 }, history: native);
             var search = Request with { Context = new SpotifyTrackSearchContext(Results: [Peer]) };
             var result = await batch.RunAsync([
@@ -259,11 +259,11 @@ public sealed class SpotifyNativeDownloadHistoryTests
         await native.RecordCompletedAsync("spotify:track:other", Format, fixture.WriteSource(), null, null);
         var attempts = 0;
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(new ScriptedBroker()),
-            async (_, destination, budget, report, token, partials) =>
+            async (_, destination, budget, report, token, partials, commit) =>
             {
                 Interlocked.Increment(ref attempts);
                 using var body = new MemoryStream(Fixture.Payload);
-                return await SoulseekFileReceiver.ReceiveAsync(body, body.Length, destination, budget, report, token, partials);
+                return await SoulseekFileReceiver.ReceiveAsync(body, body.Length, destination, budget, report, token, partials, commit);
             }, history: native);
         var item = new SpotifyNativeDownloadItem(Request with { Context = new SpotifyTrackSearchContext(Results: [Peer]) },
             Identity: fixture.In(fixture.Second));

@@ -393,6 +393,7 @@ public sealed class SoulseekSearchSessionTests
     [DataRow(false, "complete")]
     [DataRow(true, "complete")]
     [DataRow(false, "cancel")]
+    [DataRow(false, "skip")]
     [DataRow(false, "restriction")]
     public async Task BatchSearchesAndReceivesAFileThroughTheSameNativeSession(bool indirect, string outcome)
     {
@@ -480,8 +481,17 @@ public sealed class SoulseekSearchSessionTests
             }
             else
             {
-                stop.Cancel();
-                await Assert.ThrowsAsync<OperationCanceledException>(() => run);
+                if (outcome == "skip")
+                {
+                    var saved = await history.SkippedSongs.SetAsync(uri, track.Artist, track.Title, true, fixture.Deadline);
+                    Assert.AreEqual(uri, saved.Tracks.Single().Uri);
+                    Assert.AreEqual(SpotifyDownloadFileStatus.Skipped, (await run).Single().Receipt);
+                }
+                else
+                {
+                    stop.Cancel();
+                    await Assert.ThrowsAsync<OperationCanceledException>(() => run);
+                }
                 var stillConnected = session.SearchAsync("After cancellation", SearchWindow, fixture.Deadline);
                 var after = await fixture.ReadSearchAsync();
                 using var peer = await fixture.OpenPeerAsync();
