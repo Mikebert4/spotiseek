@@ -111,7 +111,10 @@ public sealed class SpotifyNativeDecisionPump(HttpClient client, TimeSpan? pollI
                 return new("selected", Match: new(match.Source, match.Score, match.Reason, outcome.SelectedQuery));
             if (outcome.FailureCode == "MATCH_REVIEW")
                 return new("review", Candidates: outcome.Candidates.Select(item => new DecisionCandidate(item.Source, item.Score, item.Reason)).ToArray());
-            return new("failed", Code: outcome.FailureCode ?? "SEARCH_FAILED", Message: outcome.FailureMessage);
+            // The worker wire predates native-session terminal codes.
+            var failureCode = SpotifySeekSearchException.IsTerminalCode(outcome.FailureCode)
+                ? "SEARCH_FAILED" : outcome.FailureCode ?? "SEARCH_FAILED";
+            return new("failed", Code: failureCode, Message: outcome.FailureMessage);
         }
         catch (Exception) when (work.Token.IsCancellationRequested) { return null; }
         catch (Exception)

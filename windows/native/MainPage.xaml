@@ -206,6 +206,8 @@
                     CornerRadius="12">
                     <StackPanel Spacing="12">
                         <TextBlock Text="Recent activity" Style="{StaticResource SubtitleTextBlockStyle}" FontWeight="SemiBold" />
+                        <TextBlock x:Name="UploadStatusText" AutomationProperties.AutomationId="UploadStatusText" TextWrapping="Wrap" Visibility="Collapsed" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="SearchStatusText" AutomationProperties.AutomationId="SearchStatusText" TextWrapping="Wrap" Visibility="Collapsed" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock x:Name="ActivityEmptyText" Text="Activity will appear when the download engine is ready." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <ListView
                             x:Name="ActivityList"

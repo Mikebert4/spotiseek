@@ -33,12 +33,15 @@ public sealed partial class MainPage : Page
     private bool _hasDownloadPreview;
     private string? _selectedWorkerPlaylistId;
     private SpotifyPlaylist? _playlistToRetry;
-    private string? _activityWorkerStartedAt;
+    private string? _activityGeneration;
+    private SpotifySeekSearchBrokerStatus? _searchStatus;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _searchClock;
     private readonly SpotifySkippedSongsSnapshotGate _skippedSongsState = new();
 
     public MainPage()
     {
         InitializeComponent();
+        Unloaded += (_, _) => ClearNetworkStatus();
         for (var count = 1; count <= 20; count++)
             ParallelDownloadsPicker.Items.Add(new ComboBoxItem { Content = count.ToString(), Tag = count });
         foreach (var (label, tag) in new[] { ("MP3", ".mp3"), ("FLAC", ".flac"), ("M4A", ".m4a"), ("AIFF", ".aiff") })
@@ -283,10 +286,11 @@ public sealed partial class MainPage : Page
         NeedsCheckingEmptyText.Visibility = MatchReviews.Count == 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
         NeedsCheckingList.Visibility = MatchReviews.Count > 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
 
-        if (_activityWorkerStartedAt != overview.StartedAt)
+        var generation = overview.ActivityGeneration ?? overview.StartedAt;
+        if (_activityGeneration != generation)
         {
             Activity.Clear();
-            _activityWorkerStartedAt = overview.StartedAt;
+            _activityGeneration = generation;
         }
         var incomingActivity = overview.Activity.OrderBy(entry => entry.Id).TakeLast(100).ToArray();
         var activityIds = incomingActivity.Select(entry => entry.Id).ToHashSet();
@@ -294,8 +298,62 @@ public sealed partial class MainPage : Page
             Activity.Remove(stale);
         foreach (var entry in incomingActivity)
             if (!Activity.Any(existing => existing.Id == entry.Id)) Activity.Add(entry);
+        SetNetworkStatus(overview);
         ActivityEmptyText.Text = "No recent activity.";
         ActivityEmptyText.Visibility = Activity.Count > 0 ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
+    }
+
+    private void SetNetworkStatus(SpotifyWorkerOverview overview)
+    {
+        UploadStatusText.Visibility = overview.Uploads is null ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
+        if (overview.Uploads is { } uploads)
+            UploadStatusText.Text = $"Uploads · {uploads.ActiveConnections} active · {uploads.AllowedConnections} allowed";
+
+        _searchStatus = overview.Search;
+        SearchStatusText.Visibility = _searchStatus is not null || overview.SearchStatusUnavailable
+            ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+        if (overview.SearchStatusUnavailable) SearchStatusText.Text = "Search status is temporarily unavailable.";
+        UpdateSearchCountdown();
+    }
+
+    private void UpdateSearchCountdown()
+    {
+        if (_searchStatus is not { } search)
+        {
+            _searchClock?.Stop();
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var pause = Math.Max(search.Policy.PausedUntil ?? 0, search.ConnectionRetryAt ?? 0);
+        var deadline = pause > now ? pause : search.Connected && search.Queued > 0 ? search.Policy.NextStartAt : 0;
+        var seconds = Math.Max(0, (deadline - now + 999) / 1000);
+        var counts = $"Searches · {search.Active} active · {search.Queued} waiting";
+        SearchStatusText.Text = search.PolicyFaulted ? "The search policy is unavailable."
+            : pause > now ? $"Searches paused for {seconds / 60}m {seconds % 60}s."
+            : !search.Connected ? "Soulseek disconnected."
+            : seconds > 0 ? $"{counts} · next in {seconds}s" : counts;
+
+        if (search.PolicyFaulted || seconds == 0)
+        {
+            _searchClock?.Stop();
+            return;
+        }
+        if (_searchClock is null)
+        {
+            _searchClock = DispatcherQueue.CreateTimer();
+            _searchClock.Interval = TimeSpan.FromSeconds(1);
+            _searchClock.Tick += (_, _) => UpdateSearchCountdown();
+        }
+        if (!_searchClock.IsRunning) _searchClock.Start();
+    }
+
+    private void ClearNetworkStatus()
+    {
+        _searchStatus = null;
+        _searchClock?.Stop();
+        UploadStatusText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        SearchStatusText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
     }
 
     private void SetJobSummary(SpotifyWorkerJobSnapshot job) => PlaylistLoadStatus.Text = job.State is "running" or "cancelling"
@@ -414,6 +472,7 @@ public sealed partial class MainPage : Page
 
     public void SetActivityFailure(string detail)
     {
+        ClearNetworkStatus();
         ActivityEmptyText.Text = detail;
         ActivityEmptyText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
     }
@@ -454,6 +513,7 @@ public sealed partial class MainPage : Page
 
     public void SetWorkerState(WorkerState state, string? error)
     {
+        if (state != WorkerState.Ready) ClearNetworkStatus();
         switch (state)
         {
             case WorkerState.Starting:

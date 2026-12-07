@@ -13,7 +13,8 @@ internal sealed record SpotifyNativeDownloadResult(
     string? Path = null, string? ReviewId = null, string? FileRevision = null, string? ArchivedPath = null);
 
 internal sealed record SpotifyNativeDownloadProgress(
-    int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer, double? ExpectedBytes = null, bool Skipping = false);
+    int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer, double? ExpectedBytes = null, bool Skipping = false,
+    string? RetryCode = null);
 
 internal enum SoulseekPeerFailure
 {
@@ -47,7 +48,7 @@ internal sealed class SpotifyNativeDownloadBatch(
     public async Task<IReadOnlyList<SpotifyNativeDownloadResult>> RunAsync(
         IReadOnlyList<SpotifyNativeDownloadItem> items, int parallelism,
         Action<int, SpotifyNativeDownloadProgress>? onProgress = null, CancellationToken cancellationToken = default,
-        Action<int, SpotifyNativeDownloadResult>? onResult = null)
+        Action<int, SpotifyNativeDownloadResult>? onResult = null, Action? onFinishing = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
         cancellationToken.ThrowIfCancellationRequested();
@@ -67,7 +68,11 @@ internal sealed class SpotifyNativeDownloadBatch(
                     return;
                 if (active.Values.Any(budget => budget.Status is not { Extended: true, Timeout: null })) return;
                 foreach (var budget in active.Values) finishing |= budget.GrantFinalGrace();
+                if (!finishing) return;
             }
+
+            try { onFinishing?.Invoke(); }
+            catch (Exception) { } // Display observers do not own the attempt.
         }
 
         using var stopTail = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -378,6 +383,7 @@ internal sealed class SpotifyNativeDownloadBatch(
                     return Failed(failure);
                 excluded.Add(source.User.Trim());
                 context = context with { LastError = failure };
+                report(new(attempts, null, null, RetryCode: failure.Code));
                 fresh = failure.Code == "PEER_UNAVAILABLE";
                 competingSources.Clear();
             }

@@ -4,7 +4,11 @@ using System.Text.Json.Serialization;
 
 namespace SpotifySeek.Native.Core;
 
-public sealed record SpotifyWorkerTrackStatus(string Id, string State, int? Percent, string Message, string? ReviewId = null, string? FileRevision = null, string? Uri = null);
+public sealed record SpotifyWorkerTrackSearchStatus(string Stage, int QueryIndex, int QueryCount, SpotifySeekSearchQueueInfo? Wait);
+public sealed record SpotifyWorkerTrackTransferStatus(long ReceivedBytes, double? ExpectedBytes, bool Extended, bool Finishing);
+public sealed record SpotifyWorkerTrackStatus(string Id, string State, int? Percent, string Message,
+    string? ReviewId = null, string? FileRevision = null, string? Uri = null,
+    SpotifyWorkerTrackSearchStatus? Search = null, SpotifyWorkerTrackTransferStatus? Transfer = null);
 public sealed record SpotifyWorkerPreview(IReadOnlyList<SpotifyWorkerTrackStatus> Rows, string Directory,
     long? SettingsRevision = null, long? SkipRevision = null);
 public sealed record SpotifyWorkerSettings(string ParentFolder, int ParallelDownloads, long Revision = 0);
@@ -48,18 +52,25 @@ public sealed class SpotifyWorkerMatchReview(
 }
 public sealed class SpotifyWorkerActivity(long id, string timestamp, string level, string message, string? jobId)
 {
-    public long Id { get; set; } = id;
-    public string Timestamp { get; set; } = timestamp;
-    public string Level { get; set; } = level;
-    public string Message { get; set; } = message;
-    public string? JobId { get; set; } = jobId;
+    public long Id { get; } = id;
+    public string Timestamp { get; } = timestamp;
+    public string Level { get; } = level;
+    public string Message { get; } = message;
+    public string? JobId { get; } = jobId;
     public string Header => Timestamp + " · " + Level;
 }
+
+public sealed record SpotifyWorkerUploads(int ActiveConnections, int AllowedConnections, int SharedFolders, bool Supported);
+
 public sealed record SpotifyWorkerOverview(
     IReadOnlyList<SpotifyWorkerJobSnapshot> Jobs,
     IReadOnlyList<SpotifyWorkerMatchReview> Reviews,
     IReadOnlyList<SpotifyWorkerActivity> Activity,
-    string StartedAt = "");
+    string StartedAt = "",
+    string? ActivityGeneration = null,
+    SpotifySeekSearchBrokerStatus? Search = null,
+    SpotifyWorkerUploads? Uploads = null,
+    bool SearchStatusUnavailable = false);
 
 /// <summary>Keeps delayed skip responses from replacing a newer confirmed view.</summary>
 public sealed class SpotifySkippedSongsSnapshotGate
@@ -230,7 +241,24 @@ public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
         var activity = root.TryGetProperty("logs", out var logNodes) && logNodes.ValueKind == JsonValueKind.Array
             ? logNodes.EnumerateArray().Select(ReadActivity).ToArray()
             : [];
-        return new(jobs, reviews, activity, ReadString(root, "startedAt"));
+        var uploads = ReadUploads(root);
+        return new(jobs, reviews, activity, ReadString(root, "startedAt"), Uploads: uploads);
+    }
+
+    private static SpotifyWorkerUploads? ReadUploads(JsonElement root)
+    {
+        if (!root.TryGetProperty("uploads", out var uploads) || uploads.ValueKind != JsonValueKind.Object ||
+            !TryCount("activeConnections", out var active) || !TryCount("allowedConnections", out var allowed) ||
+            !TryCount("sharedFolders", out var folders) || !uploads.TryGetProperty("supported", out var supported) ||
+            supported.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return null;
+        return new(active, allowed, folders, supported.GetBoolean());
+
+        bool TryCount(string name, out int count)
+        {
+            count = 0;
+            return uploads.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+                value.TryGetInt32(out count) && count >= 0;
+        }
     }
 
     private async Task<JsonDocument> ReadStatusAsync(CancellationToken cancellationToken)

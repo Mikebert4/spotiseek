@@ -572,6 +572,64 @@ public sealed class SoulseekSearchSessionTests
         Assert.IsEmpty(Directory.GetFiles(library.Music));
     }
 
+    [TestMethod]
+    public async Task EngineOverviewTracksActualQueuedWorkAndTheSavedRestrictionWithoutRepeatingEvents()
+    {
+        var clock = new WallClock();
+        await using var server = new SearchFixture(clock: clock);
+        using var library = new LibraryFixture();
+        await using var engine = await server.ConnectEngineAsync(library.Paths, library.Music);
+        var first = await engine.GetOverviewAsync(server.Deadline);
+        Assert.IsTrue(first.Search!.Connected);
+        Assert.AreEqual(0, first.Uploads?.AllowedConnections);
+        Assert.AreEqual(0, first.Uploads?.ActiveConnections);
+        Assert.AreEqual(false, first.Uploads?.Supported);
+        Assert.AreEqual("Soulseek connected.", first.Activity.Single().Message);
+        Assert.ThrowsExactly<IOException>(() => library.Paths.AcquireWorkerLease());
+        var plan = engine.Jobs.Prepare(new SpotifyPlaylist("queue-fixture", "Queue fixture", "", false, 1),
+            [new SpotifyPlaylistTrack("spotify:track:queue", "Fixture Artist", "Queue song", "", 120_000)], new());
+        var started = engine.Jobs.Start(plan);
+
+        var queued = await WaitForOverviewAsync(overview => overview.Search?.Queued == 1 &&
+            overview.Jobs.Single().Tracks.Single().Search?.Wait?.Reason == SpotifySeekSearchWaitReason.Pacing);
+        Assert.AreEqual(0, queued.Search!.Active);
+        Assert.IsTrue(queued.Search.Policy.NextStartAt > clock.GetUtcNow().ToUnixTimeMilliseconds());
+        Assert.AreEqual("Waiting for the next search allowance.", queued.Jobs.Single().Tracks.Single().Message);
+
+        await server.SendNoticeAsync(36, 0, "server", "You have been banned for 30 minutes.");
+        await server.ExpectAcknowledgementAsync(36);
+        var paused = await WaitForOverviewAsync(overview => overview.Search?.Connected == false &&
+            overview.Jobs.Single().State == "completed" &&
+            overview.Activity.Any(entry => entry.Message == "Soulseek restricted this connection. Searches are paused."));
+        Assert.AreEqual(started.Id, paused.Jobs.Single().Id);
+        Assert.AreEqual("failed", paused.Jobs.Single().Tracks.Single().State);
+        Assert.AreEqual("SEARCH_RESTRICTED", paused.Search!.ConnectionFailureCode);
+        Assert.AreEqual(clock.GetUtcNow().AddMinutes(30).ToUnixTimeMilliseconds(), paused.Search.Policy.PausedUntil);
+        Assert.AreEqual(0, paused.Search.Queued);
+        Assert.IsFalse(paused.Activity.Any(entry => entry.Message.Contains("No suitable match", StringComparison.Ordinal)));
+        var second = await engine.GetOverviewAsync(server.Deadline);
+        CollectionAssert.AreEqual(paused.Activity.Select(entry => entry.Id).ToArray(), second.Activity.Select(entry => entry.Id).ToArray());
+
+        await engine.DisposeAsync();
+        await server.ExpectClosedAsync(server.ServerWire);
+        using (library.Paths.AcquireWorkerLease()) { }
+        var blocked = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(
+            () => server.StartEngineAsync(library.Paths, library.Music));
+        Assert.AreEqual("SEARCH_RESTRICTED", blocked.Code);
+        Assert.IsFalse(server.HasPendingLogin);
+        using (library.Paths.AcquireWorkerLease()) { }
+
+        async Task<SpotifyWorkerOverview> WaitForOverviewAsync(Func<SpotifyWorkerOverview, bool> test)
+        {
+            while (true)
+            {
+                var current = await engine.GetOverviewAsync(server.Deadline);
+                if (test(current)) return current;
+                await Task.Delay(5, server.Deadline);
+            }
+        }
+    }
+
     private sealed class SearchFixture : IAsyncDisposable
     {
         private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(10));
@@ -596,19 +654,42 @@ public sealed class SoulseekSearchSessionTests
         public async Task<SoulseekSearchSession> ConnectAsync(TimeSpan? handshakeTimeout = null)
         {
             var start = await StartLoginAsync(success: true, handshakeTimeout);
+            await ReadAdvertisedPortAsync();
+            return _session = await start;
+        }
+
+        public Task<SpotifyNativeEngine> StartEngineAsync(SpotifySeekDataPaths paths, string music) =>
+            SpotifyNativeEngine.OpenLoopbackAsync(paths, (IPEndPoint)_listener.LocalEndpoint,
+                new("synthetic-client", "fixture", "fixture-password"), 177, 1, music, music, Deadline, _clock);
+
+        public async Task<SpotifyNativeEngine> ConnectEngineAsync(SpotifySeekDataPaths paths, string music)
+        {
+            var start = StartEngineAsync(paths, music);
+            await ReplyToLoginAsync(success: true, "fixture rejection");
+            await ReadAdvertisedPortAsync();
+            return await start;
+        }
+
+        private async Task ReadAdvertisedPortAsync()
+        {
             using var port = await ReadServerMessageAsync();
             Assert.AreEqual(2U, port.ReadUInt32());
             var advertisedPort = port.ReadUInt32();
             Assert.IsTrue(advertisedPort is > 0 and <= ushort.MaxValue);
             Assert.AreEqual(port.BaseStream.Length, port.BaseStream.Position);
             _advertised = new IPEndPoint(IPAddress.Loopback, (int)advertisedPort);
-            return _session = await start;
         }
 
         public async Task<Task<SoulseekSearchSession>> StartLoginAsync(bool success, TimeSpan? handshakeTimeout = null,
             string rejection = "fixture rejection")
         {
             var start = StartLocalAsync(handshakeTimeout);
+            await ReplyToLoginAsync(success, rejection);
+            return start;
+        }
+
+        private async Task ReplyToLoginAsync(bool success, string rejection)
+        {
             _server = await _listener.AcceptTcpClientAsync(Deadline);
             using (var login = await ReadServerMessageAsync())
             {
@@ -631,7 +712,7 @@ public sealed class SoulseekSearchSessionTests
                     writer.Write((byte)0);
                 }
             }, Deadline);
-            return start;
+
         }
 
         public bool HasPendingLogin => _listener.Pending();

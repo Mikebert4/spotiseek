@@ -172,6 +172,8 @@ try {
         Invoke-SmokeButton (Wait-SmokeElement -Name 'Review match')
         Invoke-SmokeButton (Wait-SmokeElement -Name 'Download selected version')
         $null = Wait-SmokeElement -Name 'Needs checking (2)'
+        $uploads = Wait-SmokeElement -AutomationId 'UploadStatusText'
+        if ($uploads.Current.Name -notmatch '0 active.*0 allowed') { throw 'The upload status did not reflect the engine snapshot.' }
         $null = Wait-SmokeElement -Name 'Fixture action: approve approve'
 
         Invoke-SmokeButton (Wait-SmokeElement -Name 'Review match')

@@ -41,7 +41,9 @@ public sealed record SpotifySeekSearchBrokerStatus(
     int Concurrency,
     bool Connected,
     bool PolicyFaulted,
-    SpotifySeekSearchPolicySnapshot Policy);
+    SpotifySeekSearchPolicySnapshot Policy,
+    string? ConnectionFailureCode = null,
+    long? ConnectionRetryAt = null);
 
 public sealed class SpotifySeekSearchException(
     string code, string message, Exception? inner = null, long? retryAtUnixMilliseconds = null)
@@ -49,6 +51,9 @@ public sealed class SpotifySeekSearchException(
 {
     public string Code { get; } = code;
     public long? RetryAtUnixMilliseconds { get; } = retryAtUnixMilliseconds;
+
+    internal static bool IsTerminalCode(string? code) => code is "SEARCH_RESTRICTED" or "SEARCH_POLICY_UNAVAILABLE"
+        or "SEARCH_POLICY_ERROR" or "SEARCH_PAUSED" or "BACKEND_DISCONNECTED" or "RELOGGED";
 }
 
 /// <summary>
@@ -64,6 +69,7 @@ public interface ISoulseekSearchClient : IAsyncDisposable
 internal interface ISoulseekSearchSessionStatus
 {
     SpotifySeekSearchException? TerminalFailure { get; }
+    SpotifySeekSearchException? PublishedFailure => TerminalFailure;
     event Action<SpotifySeekSearchException>? SessionClosed;
 }
 
@@ -125,11 +131,22 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
         if (client is ISoulseekSearchSessionStatus status)
         {
             status.SessionClosed += OnSessionClosed;
-            if (status.TerminalFailure is { } failure) OnSessionClosed(failure);
+            if (status.PublishedFailure is { } failure) OnSessionClosed(failure);
         }
     }
 
     public event Action<Exception>? PolicyFaulted;
+    internal event Action<SpotifySeekSearchException>? ConnectionEnded;
+
+    internal SpotifySeekSearchException? ConnectionFailure
+    {
+        get { lock (gate) return sessionFailure; }
+    }
+
+    internal bool HasPolicyFault
+    {
+        get { lock (gate) return policyFault is not null; }
+    }
 
     public Task<SpotifySeekSearchResponse> SearchAsync(
         SpotifySeekSearchRequest request,
@@ -226,6 +243,7 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
             entries = queue.ToArray();
         }
         foreach (var entry in entries) CompleteEntry(entry, null, failure);
+        try { ConnectionEnded?.Invoke(failure); } catch { }
         if (policyUnavailable)
             try { PolicyFaulted?.Invoke(failure); } catch { }
         SignalPump();
@@ -263,6 +281,7 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
         long completed;
         bool isConnected;
         bool hasFault;
+        SpotifySeekSearchException? ended;
         lock (gate)
         {
             ThrowIfDisposedLocked();
@@ -273,13 +292,14 @@ public sealed class SpotifySeekSearchBroker : ISpotifySeekQueryBroker, IAsyncDis
             completed = completedQueries;
             isConnected = connected;
             hasFault = policyFault is not null;
+            ended = sessionFailure;
         }
 
         SpotifySeekSearchPolicySnapshot policy;
         try { policy = pacer.Snapshot(); }
         catch (ObjectDisposedException) when (IsDisposed()) { throw new ObjectDisposedException(nameof(SpotifySeekSearchBroker)); }
         return new SpotifySeekSearchBrokerStatus(activeCount, queuedCount, queryCount, resultCount,
-            completed, options.Concurrency, isConnected, hasFault, policy);
+            completed, options.Concurrency, isConnected, hasFault, policy, ended?.Code, ended?.RetryAtUnixMilliseconds);
     }
 
     /// <summary>Reads status away from the UI thread because policy refresh may wait on local disk or a named mutex.</summary>

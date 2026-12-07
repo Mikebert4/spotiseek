@@ -34,7 +34,8 @@ public sealed partial class MainWindow
                     startedAt = "2026-12-06T10:00:00Z",
                     jobs = Array.Empty<object>(),
                     matchReviews = _pendingReviews.Select(Review).ToArray(),
-                    logs = _logs.ToArray()
+                    logs = _logs.ToArray(),
+                    uploads = new { activeConnections = 0, allowedConnections = 0, sharedFolders = 0, supported = false }
                 });
             }
 

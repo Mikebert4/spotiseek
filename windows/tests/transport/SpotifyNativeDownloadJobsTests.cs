@@ -202,6 +202,48 @@ public sealed class SpotifyNativeDownloadJobsTests
         Assert.AreEqual("The batch stopped before this song could be processed.", final.Tracks[0].Message);
     }
 
+    [TestMethod]
+    public async Task RetryAndCancellationAreRecordedOnceWithoutRawPeerErrorsOrSecrets()
+    {
+        using var files = new JobFiles();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var waiting = Signal();
+        var activity = new SpotifyNativeActivity(TimeProvider.System, ["fixture-password"]);
+        var batch = CreateBatch(async (source, _, _, _, token, _, _, _) =>
+        {
+            if (source.User == "first")
+                throw new EndOfStreamException("raw peer details bearer fixture-exception-secret");
+            waiting.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("The second source should have been cancelled.");
+        });
+        await using var jobs = new SpotifyNativeDownloadJobs(batch, activity: activity);
+        var track = files.Track("fixture-password song", "first");
+        var request = track.Item.Search;
+        var source = request.Context!.Results!.Single();
+        track = track with
+        {
+            Item = track.Item with { Search = request with { Context = new(Results: [source, source with { User = "second" }]) } }
+        };
+        var job = jobs.Start(Playlist with { Name = "Playlist fixture-password" }, [track], 1);
+        await waiting.Task.WaitAsync(deadline.Token);
+        Assert.IsTrue(jobs.Cancel(job.Id));
+        Assert.IsTrue(jobs.Cancel(job.Id));
+        var final = await new SpotifyWorkerJobMonitor(TimeSpan.FromMilliseconds(5))
+            .WaitForCompletionAsync(job, (id, _) => Task.FromResult(jobs.Read(id)), cancellationToken: deadline.Token);
+
+        Assert.AreEqual("cancelled", final.State);
+        var messages = activity.Read().Select(item => item.Message).ToArray();
+        Assert.HasCount(4, messages);
+        Assert.IsTrue(messages.Any(message => message.Contains("retry 1/3", StringComparison.Ordinal)));
+        Assert.IsTrue(messages.Any(message => message.Contains("cancellation requested", StringComparison.Ordinal)));
+        Assert.IsTrue(messages.Any(message => message.Contains("batch cancelled after 0 of 1", StringComparison.Ordinal)));
+        Assert.IsTrue(messages.All(message => !message.Contains("fixture-password", StringComparison.Ordinal) &&
+            !message.Contains("fixture-exception-secret", StringComparison.Ordinal)));
+        Assert.IsTrue(activity.Read().All(item => item.JobId == job.Id));
+        CollectionAssert.AreEqual(messages, activity.Read().Select(item => item.Message).ToArray());
+    }
+
     private static SpotifyNativeDownloadBatch CreateBatch(SoulseekDownloadAttempt download) =>
         new(new SpotifyTrackSearchCoordinator(new ScriptedBroker()), download);
 

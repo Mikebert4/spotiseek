@@ -157,6 +157,8 @@ public sealed class SpotifyNativeDownloadBatchTests
         var releaseSlow = NewSignal();
         var releaseQuick = NewSignal();
         var releaseQueued = NewSignal();
+        var finishing = NewSignal();
+        var finishingEvents = 0;
         var timing = new SoulseekTransferTiming(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(10),
             TimeSpan.FromSeconds(100), TimeSpan.FromSeconds(30));
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(new ScriptedBroker()),
@@ -180,7 +182,11 @@ public sealed class SpotifyNativeDownloadBatchTests
             fixture.Item(Track, [Source(Track, "slow")]),
             fixture.Item(quickTrack, [Source(quickTrack, "quick")]),
             fixture.Item(queuedTrack, [Source(queuedTrack, "queued")])
-        ], 2, cancellationToken: fixture.Deadline);
+        ], 2, cancellationToken: fixture.Deadline, onFinishing: () =>
+        {
+            Interlocked.Increment(ref finishingEvents);
+            finishing.TrySetResult();
+        });
         var slowBudget = await slow.Task.WaitAsync(fixture.Deadline);
         await quick.Task.WaitAsync(fixture.Deadline);
         clock.Advance(5_000);
@@ -192,13 +198,16 @@ public sealed class SpotifyNativeDownloadBatchTests
         var queuedBudget = await queued.Task.WaitAsync(fixture.Deadline);
         Assert.IsFalse(queuedBudget.Status.Extended);
         Assert.IsFalse(slowBudget.Status.Finishing);
+        Assert.IsFalse(finishing.Task.IsCompleted);
         releaseQueued.SetResult();
-        while (!slowBudget.Status.Finishing) await Task.Delay(10, fixture.Deadline);
+        await finishing.Task.WaitAsync(fixture.Deadline);
+        Assert.IsTrue(slowBudget.Status.Finishing);
         Assert.IsFalse(run.IsCompleted);
 
         releaseSlow.SetResult();
         var result = await run;
         Assert.HasCount(3, result);
+        Assert.AreEqual(1, finishingEvents);
         Assert.IsTrue(result.All(item => item.Receipt == SpotifyDownloadFileStatus.Downloaded));
     }
 

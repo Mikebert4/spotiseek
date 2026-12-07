@@ -302,6 +302,8 @@ public sealed class SpotifyTrackSearchCoordinator
                 var code = exception is SpotifySeekSearchException searchException ? searchException.Code : "SEARCH_ERROR";
                 details.Add(new SpotifyTrackSearchQueryDetail(plan.Kind, plan.Query, 0, failedSearchTime, failedQueueTime,
                     elapsed, false, code));
+                if (SpotifySeekSearchException.IsTerminalCode(code))
+                    return Failed(code, exception.Message, [], false);
             }
         }
 

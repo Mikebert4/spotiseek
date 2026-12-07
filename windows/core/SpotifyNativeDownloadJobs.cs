@@ -6,11 +6,12 @@ namespace SpotifySeek.Native.Core;
 internal sealed record SpotifyNativeJobTrack(string Uri, SpotifyNativeDownloadItem Item);
 
 internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch, TimeProvider? timeProvider = null,
-    SpotifyNativeDownloadSettings? settings = null) : IAsyncDisposable
+    SpotifyNativeDownloadSettings? settings = null, SpotifyNativeActivity? activity = null) : IAsyncDisposable
 {
     private const int RecentFinishedJobs = 20;
     private static readonly TimeSpan FinalPollWindow = TimeSpan.FromMinutes(1);
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
+    private readonly SpotifyNativeActivity _activity = activity ?? new(timeProvider ?? TimeProvider.System);
     private readonly object _gate = new();
     private readonly LinkedList<Job> _jobs = new();
     private readonly Queue<(Job Job, long Timestamp)> _finishedJobs = new();
@@ -93,11 +94,25 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
     {
         var job = new Job(playlist, tracks, reviewId, directory);
         _jobs.AddFirst(job);
+        _activity.Add("info", $"{PlaylistLabel(job)} started a batch of {job.Rows.Length} songs.", job.Id);
         if (job.IsActive)
             job.Completion = Task.Run(() => RunAsync(job, parallelism));
         else
+        {
+            RecordBatchEnd(job);
             RememberFinishedJob(job);
+        }
         return job.Snapshot();
+    }
+
+    public SpotifyWorkerOverview ReadOverview()
+    {
+        lock (_gate)
+        {
+            TrimFinishedJobs();
+            return new(_jobs.Select(job => job.Snapshot()).ToArray(), ReadReviews(), _activity.Read(),
+                _activity.StartedAt, _activity.Generation);
+        }
     }
 
     public SpotifyWorkerJobSnapshot? Read(string id)
@@ -124,8 +139,23 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
         {
             var job = _jobs.FirstOrDefault(job => job.Id == id);
             if (job is null || !job.IsActive) return false;
-            job.RequestCancellation();
+            RequestCancellation(job);
             return true;
+        }
+    }
+
+    private void RequestCancellation(Job job)
+    {
+        if (!job.RequestCancellation()) return;
+        _activity.Add("warn", $"{PlaylistLabel(job)} cancellation requested.", job.Id);
+    }
+
+    private void RecordFinishing(Job job)
+    {
+        lock (_gate)
+        {
+            if (job.State == "running")
+                _activity.Add("info", $"{PlaylistLabel(job)} entered the final finishing window.", job.Id);
         }
     }
 
@@ -136,7 +166,7 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
         try
         {
             await batch.RunAsync(job.Items, parallelism, (index, progress) => UpdateProgress(job, index, progress),
-                stop.Token, (index, result) => UpdateResult(job, index, result)).ConfigureAwait(false);
+                stop.Token, (index, result) => UpdateResult(job, index, result), () => RecordFinishing(job)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception) { failure = true; }
@@ -167,9 +197,12 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
                 {
                     State = job.State,
                     Percent = null,
+                    Search = null,
+                    Transfer = null,
                     Message = failure ? "The batch stopped before this song could be processed." : string.Empty
                 };
             }
+            RecordBatchEnd(job);
             RememberFinishedJob(job);
         }
     }
@@ -182,7 +215,16 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
             var row = job.Rows[index];
             if (row.State == "skipping") return;
             if (progress.Skipping)
-                job.Rows[index] = row with { State = "skipping", Percent = null, Message = "Stopping this song." };
+                job.Rows[index] = row with
+                {
+                    State = "skipping", Percent = null, Message = "Stopping this song.", Search = null, Transfer = null
+                };
+            else if (progress.RetryCode is { } retry)
+            {
+                _activity.Add("warn", $"{SongLabel(job, index)} {FailureLabel(retry)} Looking for a different source (retry {progress.Attempt}/3).", job.Id);
+                job.Rows[index] = row with { State = "searching", Percent = null, Message = "Looking for another source.",
+                    Search = null, Transfer = null };
+            }
             else if (progress.Transfer is { } transfer)
             {
                 var percent = progress.ExpectedBytes is > 0 and < double.PositiveInfinity
@@ -192,7 +234,9 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
                 {
                     State = "downloading",
                     Percent = percent,
-                    Message = transfer.Finishing ? "Final finishing window." : string.Empty
+                    Message = transfer.Finishing ? "Final finishing window." : string.Empty,
+                    Search = null,
+                    Transfer = new(transfer.ReceivedBytes, progress.ExpectedBytes, transfer.Extended, transfer.Finishing)
                 };
             }
             else if (progress.Search is { } search)
@@ -201,7 +245,16 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
                 {
                     State = "searching",
                     Percent = null,
-                    Message = search.Queued ? "Waiting for a search slot." : string.Empty
+                    Message = search.Queue?.Reason switch
+                    {
+                        SpotifySeekSearchWaitReason.Pacing => "Waiting for the next search allowance.",
+                        SpotifySeekSearchWaitReason.Connection => "Waiting for Soulseek to reconnect.",
+                        SpotifySeekSearchWaitReason.Restriction => "Searches are paused by Soulseek.",
+                        SpotifySeekSearchWaitReason.Concurrency => "Waiting for a search slot.",
+                        _ => string.Empty
+                    },
+                    Search = new(search.QueryKind, search.QueryIndex, search.QueryCount, search.Queue),
+                    Transfer = null
                 };
             }
         }
@@ -230,12 +283,81 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
                     : "Previous version preserved in Rejected versions. " + message;
             job.Rows[index] = job.Rows[index] with
             {
-                State = state, Percent = percent, Message = message, ReviewId = result.ReviewId, FileRevision = result.FileRevision
+                State = state, Percent = percent, Message = message, ReviewId = result.ReviewId, FileRevision = result.FileRevision,
+                Search = null, Transfer = null
             };
             job.Finished[index] = true;
             job.Processed++;
+            RecordSongEnd(job, index, state, result);
         }
     }
+
+    private void RecordSongEnd(Job job, int index, string state, SpotifyNativeDownloadResult result)
+    {
+        var description = state switch
+        {
+            "complete" => "Downloaded.",
+            "exists" => "Already present.",
+            "copied" => "Copied from a known local file.",
+            "skipped" => "Skipped by choice.",
+            "exists_elsewhere" => "Kept in its other playlist folder.",
+            "needs_review" => "A match needs checking.",
+            "wrong_version" => "A previously rejected version is in this folder.",
+            "not_found" => "No suitable match was found.",
+            _ => FailureLabel(result.Error?.Code)
+        };
+        var level = state is "complete" or "exists" or "copied" ? "success" : state == "failed" ? "error" : "info";
+        if (result.Receipt is not null && result.Error is { } error)
+        {
+            description += " " + FailureLabel(error.Code);
+            level = "warn";
+        }
+        if (result.ArchivedPath is not null) description = "Previous version archived. " + description;
+        _activity.Add(level, $"{SongLabel(job, index)} {description}", job.Id);
+    }
+
+    private void RecordBatchEnd(Job job)
+    {
+        var name = PlaylistLabel(job);
+        if (job.State is "cancelled" or "failed")
+        {
+            _activity.Add(job.State == "failed" ? "error" : "warn",
+                $"{name} batch {job.State} after {job.Processed} of {job.Rows.Length} songs.", job.Id);
+            return;
+        }
+        var counts = job.Rows.ToLookup(row => row.State, StringComparer.Ordinal);
+        var problems = counts["failed"].Count() + counts["not_found"].Count() + counts["wrong_version"].Count();
+        _activity.Add(problems > 0 ? "warn" : "success",
+            $"{name} finished. {counts["complete"].Count()} downloaded, {counts["exists"].Count()} already present, " +
+            $"{counts["copied"].Count()} copied, {counts["skipped"].Count() + counts["exists_elsewhere"].Count()} skipped, " +
+            $"{counts["needs_review"].Count()} need checking, {problems} need another try.", job.Id);
+    }
+
+    private string PlaylistLabel(Job job) => $"“{_activity.Label(job.Playlist.Name)}”";
+
+    private string SongLabel(Job job, int index) =>
+        $"Song {index + 1} of {job.Rows.Length} “{_activity.Label(job.Items[index].Search.Track.Title)}”.";
+
+    private static string FailureLabel(string? code) => code switch
+    {
+        "SEARCH_RESTRICTED" => "Soulseek restricted this connection.",
+        "SEARCH_POLICY_UNAVAILABLE" or "SEARCH_POLICY_ERROR" => "The search policy could not be read or saved.",
+        "SEARCH_PAUSED" => "The search cooldown is still active.",
+        "BACKEND_DISCONNECTED" or "RELOGGED" => "The Soulseek connection closed.",
+        "PEER_ERROR" or "PEER_UNAVAILABLE" => "The source stopped or became unavailable.",
+        "NO_PROGRESS" or "STALLED" => "The transfer stopped making progress.",
+        "REJECTED_CONTENT" => "The source sent a previously rejected version.",
+        "MAX_DURATION" or "FINAL_WINDOW" => "The transfer ran out of time.",
+        "FILE_ERROR" => "There was a local file error.",
+        "HISTORY_ERROR" => "The download history could not be saved.",
+        "REVIEW_ERROR" => "The match review could not be read or saved.",
+        "SKIP_LIST_ERROR" => "The saved skip choices could not be read.",
+        "ARCHIVE_ERROR" => "The previous version could not be archived.",
+        "FILE_CHANGED" => "The original song has changed since preview.",
+        "TRACK_BUSY" => "The song is already being processed.",
+        "APPROVED_SOURCE_UNAVAILABLE" => "The approved source became unavailable.",
+        _ => "This song did not finish."
+    };
 
     private void RememberFinishedJob(Job job)
     {
@@ -256,7 +378,7 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
         {
             if (_shutdown is not null) return new(_shutdown);
             var jobs = _jobs.Where(job => job.IsActive).ToArray();
-            foreach (var job in jobs) job.RequestCancellation();
+            foreach (var job in jobs) RequestCancellation(job);
             var previewCancellation = _previewStop.CancelAsync();
             _shutdown = DrainAsync(Task.WhenAll(jobs.Select(job => job.Completion).Concat(_operations).Append(previewCancellation)));
             return new(_shutdown);
@@ -285,11 +407,12 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
         public Task? Cancellation { get; private set; }
         public Task Completion { get; set; } = Task.CompletedTask;
 
-        public void RequestCancellation()
+        public bool RequestCancellation()
         {
-            if (State != "running") return;
+            if (State != "running") return false;
             State = "cancelling";
             Cancellation = Stop!.CancelAsync();
+            return true;
         }
 
         public SpotifyWorkerJobSnapshot Snapshot() =>

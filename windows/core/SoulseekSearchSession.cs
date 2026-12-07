@@ -115,6 +115,11 @@ internal sealed partial class SoulseekSearchSession : ISoulseekSearchClient, ISo
         get { lock (_gate) return _closed || _restrictionUntil is not null ? ClosedError() : null; }
     }
 
+    SpotifySeekSearchException? ISoulseekSearchSessionStatus.PublishedFailure
+    {
+        get { lock (_gate) return _terminalPublished ? ClosedError() : null; }
+    }
+
     public async Task<IReadOnlyList<SoulseekTrackSource>> SearchAsync(
         string query, TimeSpan timeout, CancellationToken cancellationToken)
     {

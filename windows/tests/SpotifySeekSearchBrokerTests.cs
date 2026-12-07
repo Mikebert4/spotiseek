@@ -348,6 +348,8 @@ public sealed class SpotifySeekSearchBrokerTests
     {
         var client = new FakeClient();
         await using var broker = CreateBroker(client);
+        var connectionEnds = 0;
+        broker.ConnectionEnded += _ => connectionEnds++;
         var cacheRequest = new SpotifySeekSearchRequest("cache before restriction", TimeSpan.FromSeconds(2));
         var cached = broker.SearchAsync(cacheRequest);
         await client.WaitForCallCountAsync(1);
@@ -363,6 +365,7 @@ public sealed class SpotifySeekSearchBrokerTests
         var failure = await Assert.ThrowsExactlyAsync<SpotifySeekSearchException>(() => active);
         Assert.AreEqual("SEARCH_RESTRICTED", failure.Code);
         Assert.AreEqual(42L, failure.RetryAtUnixMilliseconds);
+        Assert.AreEqual(1, connectionEnds);
         Assert.ThrowsExactly<SpotifySeekSearchException>(() => broker.SearchAsync(cacheRequest));
         Assert.AreEqual(0, broker.GetStatus().CachedQueries);
         Assert.IsFalse(broker.GetStatus().Connected);
