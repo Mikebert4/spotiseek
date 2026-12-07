@@ -33,13 +33,70 @@ internal static class SoulseekIndirectPeerProbe
             using var reader = new BinaryReader(new MemoryStream(body, writable: false));
             _ = reader.ReadUInt32();
             if (SoulseekTestWire.ReadText(reader) != expectedPeer) continue;
-            var addressBytes = new byte[sizeof(uint)];
-            BinaryPrimitives.WriteUInt32BigEndian(addressBytes, reader.ReadUInt32());
-            var address = new IPAddress(addressBytes);
+            var address = ReadIPv4(reader);
             var port = reader.ReadUInt32();
             if (!SameAddress(address, expectedAddress) || port is 0 or > ushort.MaxValue)
                 throw new InvalidDataException("The server returned an unexpected fixture endpoint.");
             return new IPEndPoint(address, (int)port);
+        }
+    }
+
+    public static async Task<TcpClient> RespondToFileRequestAsync(
+        SoulseekTestRendezvous rendezvous, IPAddress expectedAddress, string expectedPeer, uint transferToken,
+        CancellationToken cancellationToken)
+    {
+        var signalling = GetSignalling(rendezvous);
+        while (true)
+        {
+            var body = await SoulseekTestWire.ReadAsync(signalling, sizeof(uint), cancellationToken);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(body) != ConnectToPeer) continue;
+            using var reader = new BinaryReader(new MemoryStream(body, writable: false));
+            _ = reader.ReadUInt32();
+            if (SoulseekTestWire.ReadText(reader) != expectedPeer || SoulseekTestWire.ReadText(reader) != "F") continue;
+            if (body.Length - reader.BaseStream.Position != 5 * sizeof(uint) + sizeof(byte)) continue;
+            var address = ReadIPv4(reader);
+            var port = reader.ReadUInt32();
+            var callbackToken = reader.ReadUInt32();
+            var privileged = reader.ReadByte();
+            var obfuscation = reader.ReadUInt32();
+            _ = reader.ReadUInt32(); // The obfuscated port is unused in this plain-connection probe.
+            if (!SameAddress(address, expectedAddress) || port is 0 or > ushort.MaxValue || callbackToken == 0 ||
+                privileged > 1 || obfuscation != 0)
+                continue;
+
+            var client = new TcpClient(AddressFamily.InterNetwork);
+            var accepted = false;
+            try
+            {
+                try { await client.ConnectAsync(new IPEndPoint(address, (int)port), cancellationToken); }
+                catch (SocketException)
+                {
+                    await SoulseekTestWire.WriteAsync(signalling, writer =>
+                    {
+                        writer.Write(CantConnectToPeer);
+                        writer.Write(callbackToken);
+                        SoulseekTestWire.WriteText(writer, expectedPeer);
+                    }, cancellationToken);
+                    continue;
+                }
+                var wire = client.GetStream();
+                await SoulseekTestWire.WriteAsync(wire, writer =>
+                {
+                    writer.Write(PierceFirewall);
+                    writer.Write(callbackToken);
+                }, cancellationToken);
+                await SoulseekTestWire.ExpectFileTransferTokenAsync(wire, transferToken, cancellationToken);
+                accepted = true;
+                return client;
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException)
+            {
+                // A failed callback does not invalidate the concurrent direct file attempt.
+            }
+            finally
+            {
+                if (!accepted) client.Dispose();
+            }
         }
     }
 
@@ -81,6 +138,13 @@ internal static class SoulseekIndirectPeerProbe
 
     internal static bool IsCallback(byte[] body) =>
         body.Length == sizeof(byte) + sizeof(uint) && body[0] == PierceFirewall;
+
+    private static IPAddress ReadIPv4(BinaryReader reader)
+    {
+        Span<byte> address = stackalloc byte[sizeof(uint)];
+        BinaryPrimitives.WriteUInt32BigEndian(address, reader.ReadUInt32());
+        return new IPAddress(address);
+    }
 
     private static NetworkStream GetSignalling(SoulseekTestRendezvous rendezvous)
     {

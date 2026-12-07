@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 
@@ -45,9 +44,10 @@ internal static class SoulseekFileTransferProbe
             writer.Write((byte)1);
         }, cancellationToken);
 
-        using var fileClient = await AcceptFileSocketAsync(
-            ownedFileListener, peerEndpoint.Address, expectedPeer, token, cancellationToken);
+        using var fileClient = await OpenFileSocketAsync(
+            ownedFileListener, peerEndpoint.Address, expectedPeer, token, rendezvous, cancellationToken);
         using var bytes = fileClient.GetStream();
+        await bytes.WriteAsync(new byte[sizeof(ulong)], cancellationToken); // Start at offset zero.
         await ReceiveFileAsync(bytes, (long)source.Size, destinationPath, progress, cancellationToken);
     }
 
@@ -103,7 +103,7 @@ internal static class SoulseekFileTransferProbe
 
     private static async Task<TcpClient> AcceptFileSocketAsync(
         TcpListener listener, IPAddress expectedAddress, string expectedPeer, uint expectedToken,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool allowOtherCandidates = false)
     {
         while (true)
         {
@@ -116,11 +116,16 @@ internal static class SoulseekFileTransferProbe
                     throw new InvalidDataException("The file connection came from an unexpected address.");
                 var wire = client.GetStream();
                 var init = await SoulseekTestWire.ReadAsync(wire, sizeof(byte), cancellationToken);
-                // This fixture only accepts direct F connections. A late P callback may be queued here.
+                // An inbound callback on this listener belongs to the earlier control setup.
                 if (SoulseekIndirectPeerProbe.IsCallback(init)) continue;
-                await AcceptFileConnectionAsync(wire, init, expectedPeer, expectedToken, cancellationToken);
+                ValidateFileInit(init, expectedPeer);
+                await SoulseekTestWire.ExpectFileTransferTokenAsync(wire, expectedToken, cancellationToken);
                 accepted = true;
                 return client;
+            }
+            catch (Exception error) when (allowOtherCandidates && error is (IOException or InvalidDataException))
+            {
+                // Reject this socket while the independently signalled file attempt remains eligible.
             }
             finally
             {
@@ -129,8 +134,39 @@ internal static class SoulseekFileTransferProbe
         }
     }
 
-    private static async Task AcceptFileConnectionAsync(
-        Stream wire, byte[] init, string expectedPeer, uint expectedToken, CancellationToken cancellationToken)
+    private static async Task<TcpClient> OpenFileSocketAsync(
+        TcpListener listener, IPAddress expectedAddress, string expectedPeer, uint transferToken,
+        SoulseekTestRendezvous? rendezvous, CancellationToken cancellationToken)
+    {
+        if (rendezvous is null)
+            return await AcceptFileSocketAsync(listener, expectedAddress, expectedPeer, transferToken, cancellationToken);
+
+        using var attempts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var direct = AcceptFileSocketAsync(listener, expectedAddress, expectedPeer, transferToken, attempts.Token,
+            allowOtherCandidates: true);
+        var reverse = SoulseekIndirectPeerProbe.RespondToFileRequestAsync(
+            rendezvous, expectedAddress, expectedPeer, transferToken, attempts.Token);
+        var first = await Task.WhenAny(direct, reverse);
+        try
+        {
+            try { return await first; }
+            catch (Exception error) when (first == reverse && error is (IOException or InvalidDataException))
+            {
+                // Loss of the signalling channel leaves the already offered direct upload eligible.
+                first = direct;
+                return await direct;
+            }
+        }
+        finally
+        {
+            attempts.Cancel();
+            var other = first == direct ? reverse : direct;
+            try { (await other).Dispose(); }
+            catch (Exception) { } // Preserve the selected operation's outcome.
+        }
+    }
+
+    private static void ValidateFileInit(byte[] init, string expectedPeer)
     {
         using var reader = new BinaryReader(new MemoryStream(init, writable: false));
         if (reader.ReadByte() != PeerInit ||
@@ -140,12 +176,6 @@ internal static class SoulseekFileTransferProbe
         _ = reader.ReadUInt32(); // PeerInit's field is distinct from the file-transfer token.
         if (reader.BaseStream.Position != init.Length)
             throw new InvalidDataException("The file connection contains an invalid initialisation frame.");
-
-        var token = new byte[sizeof(uint)];
-        await wire.ReadExactlyAsync(token, cancellationToken);
-        if (BinaryPrimitives.ReadUInt32LittleEndian(token) != expectedToken)
-            throw new InvalidDataException("The file connection has the wrong transfer token.");
-        await wire.WriteAsync(new byte[sizeof(ulong)], cancellationToken); // Start at offset zero.
     }
 
     private static async Task ReceiveFileAsync(

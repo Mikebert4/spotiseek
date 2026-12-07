@@ -10,6 +10,14 @@ internal static class SoulseekTestWire
     private const int MaximumTextBytes = 16 * 1024;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
+    public static async Task ExpectFileTransferTokenAsync(Stream wire, uint expectedToken, CancellationToken cancellationToken)
+    {
+        var token = new byte[sizeof(uint)];
+        await wire.ReadExactlyAsync(token, cancellationToken);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(token) != expectedToken)
+            throw new InvalidDataException("The file connection has the wrong transfer token.");
+    }
+
     public static async Task<byte[]> ReadAsync(Stream wire, int minimumBodyLength, CancellationToken cancellationToken)
     {
         var header = new byte[sizeof(uint)];

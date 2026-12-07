@@ -11,6 +11,7 @@ public sealed class SoulseekFileTransferProbeTests
     private const string PeerName = "fixture-peer-é";
     private const string Title = "LUCØ – Superstar.mp3";
     private const uint TransferToken = 0x76543210;
+    private const uint FileCallbackToken = 0x912B3A4C;
     private static readonly string RemotePath = "Music" + (char)92 + Title;
     private static readonly SoulseekPeerFile SmallSource = new(RemotePath, 8, 320, 210);
 
@@ -313,6 +314,157 @@ public sealed class SoulseekFileTransferProbeTests
         Assert.IsEmpty(Directory.GetFiles(fixture.Root));
     }
 
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public async Task OnlyTheValidatedDirectOrIndirectFileSocketReceivesAnOffset(bool indirectWins, bool directArrivesFirst)
+    {
+        await using var fixture = new TransferFixture();
+        using var server = await ServerFixture.OpenAsync(fixture.Deadline);
+        using var uploader = StartLoopbackListener();
+        fixture.StartDownload(SmallSource, rendezvous: server.Rendezvous(registerBeforeDirect: false));
+        await fixture.AcceptDirectAsync();
+        await fixture.OfferAsync(SmallSource);
+
+        var directWire = directArrivesFirst ? await fixture.OpenFileAsync(token: null) : null;
+        await server.SendFileRequestAsync(uploader.LocalEndpoint);
+        using var reverse = await uploader.AcceptTcpClientAsync(fixture.Deadline);
+        var reverseWire = reverse.GetStream();
+        await fixture.ExpectFileCallbackAsync(reverseWire);
+        directWire ??= await fixture.OpenFileAsync(token: null);
+
+        var winner = indirectWins ? reverseWire : directWire;
+        var loser = indirectWins ? directWire : reverseWire;
+        await fixture.SendFileTokenAsync(winner, TransferToken);
+        await fixture.ExpectOffsetAsync(winner);
+        await ExpectClosedAsync(loser, fixture.Deadline);
+        Assert.IsFalse(File.Exists(fixture.Destination));
+        var payload = new byte[] { 21, 34, 55, 89, 144, 233, 0, 1 };
+        await winner.WriteAsync(payload, fixture.Deadline);
+        await fixture.Download;
+
+        CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
+        CollectionAssert.AreEqual(new[] { fixture.Destination }, Directory.GetFiles(fixture.Root));
+        await ExpectClosedAsync(winner, fixture.Deadline);
+    }
+
+    [TestMethod]
+    public async Task AForwardedFileRequestAfterDirectValidationDoesNotOpenAnotherSocket()
+    {
+        await using var fixture = new TransferFixture();
+        using var server = await ServerFixture.OpenAsync(fixture.Deadline);
+        using var uploader = StartLoopbackListener();
+        fixture.StartDownload(SmallSource, rendezvous: server.Rendezvous(registerBeforeDirect: false));
+        await fixture.AcceptDirectAsync();
+        await fixture.OfferAsync(SmallSource);
+
+        var direct = await fixture.OpenFileAsync();
+        await fixture.ExpectOffsetAsync(direct);
+        await server.SendFileRequestAsync(uploader.LocalEndpoint);
+        var payload = new byte[] { 21, 34, 55, 89, 144, 233, 0, 1 };
+        await direct.WriteAsync(payload, fixture.Deadline);
+        await fixture.Download;
+
+        Assert.IsFalse(uploader.Pending());
+        CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
+    }
+
+    [TestMethod]
+    public async Task IndirectFileRequestMustMatchThePeerEndpointAndBothHandshakeTokens()
+    {
+        await using var fixture = new TransferFixture();
+        using var server = await ServerFixture.OpenAsync(fixture.Deadline);
+        using var ignored = StartLoopbackListener();
+        using var uploader = StartLoopbackListener();
+        using var refused = BindWithoutListening();
+        fixture.StartDownload(SmallSource, endpoint: (IPEndPoint)refused.LocalEndPoint!,
+            rendezvous: server.Rendezvous(registerBeforeDirect: false));
+        await server.ExpectRegistrationAsync();
+        await fixture.AcceptCallbackAsync(ServerFixture.ConnectionToken);
+        await fixture.OfferAsync(SmallSource);
+
+        await server.SendFileRequestAsync(ignored.LocalEndpoint, peer: "another-fixture");
+        await server.SendFileRequestAsync(ignored.LocalEndpoint, type: "P");
+        await server.SendFileRequestAsync(ignored.LocalEndpoint, address: 0x7F000002U);
+        await server.SendFileRequestAsync(ignored.LocalEndpoint, callbackToken: 0);
+        await server.SendFileRequestAsync(ignored.LocalEndpoint, obfuscation: 1);
+        await server.SendFileRequestAsync(uploader.LocalEndpoint);
+        using (var wrong = await uploader.AcceptTcpClientAsync(fixture.Deadline))
+        {
+            var wire = wrong.GetStream();
+            await fixture.ExpectFileCallbackAsync(wire);
+            await fixture.SendFileTokenAsync(wire, FileCallbackToken);
+            await ExpectClosedAsync(wire, fixture.Deadline);
+        }
+        Assert.IsFalse(ignored.Pending());
+        Assert.IsEmpty(Directory.GetFiles(fixture.Root));
+
+        await server.SendFileRequestAsync(uploader.LocalEndpoint);
+        using var correct = await uploader.AcceptTcpClientAsync(fixture.Deadline);
+        var file = correct.GetStream();
+        await fixture.ExpectFileCallbackAsync(file);
+        await fixture.SendFileTokenAsync(file, TransferToken);
+        await fixture.ExpectOffsetAsync(file);
+        fixture.Stop.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => fixture.Download);
+        await ExpectClosedAsync(file, fixture.Deadline);
+        Assert.IsEmpty(Directory.GetFiles(fixture.Root));
+    }
+
+    [TestMethod]
+    public async Task CancellingWhileBothFileHandshakesAreIncompleteClosesBothSockets()
+    {
+        await using var fixture = new TransferFixture();
+        using var server = await ServerFixture.OpenAsync(fixture.Deadline);
+        using var uploader = StartLoopbackListener();
+        fixture.StartDownload(SmallSource, rendezvous: server.Rendezvous(registerBeforeDirect: false));
+        await fixture.AcceptDirectAsync();
+        await fixture.OfferAsync(SmallSource);
+
+        var directWire = await fixture.OpenFileAsync(token: null);
+        await server.SendFileRequestAsync(uploader.LocalEndpoint);
+        using var reverse = await uploader.AcceptTcpClientAsync(fixture.Deadline);
+        var reverseWire = reverse.GetStream();
+        await fixture.ExpectFileCallbackAsync(reverseWire);
+        fixture.Stop.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => fixture.Download);
+        await ExpectClosedAsync(directWire, fixture.Deadline);
+        await ExpectClosedAsync(reverseWire, fixture.Deadline);
+        await ExpectClosedAsync(fixture.ControlWire, fixture.Deadline);
+        Assert.IsFalse(fixture.FileListener.Server.IsBound);
+        Assert.IsEmpty(Directory.GetFiles(fixture.Root));
+    }
+
+    [TestMethod]
+    public async Task ARefusedFileCallbackReportsTheServerTokenAndLeavesTheDirectOfferEligible()
+    {
+        await using var fixture = new TransferFixture();
+        using var server = await ServerFixture.OpenAsync(fixture.Deadline);
+        using var refused = BindWithoutListening();
+        fixture.StartDownload(SmallSource, rendezvous: server.Rendezvous(registerBeforeDirect: false));
+        await fixture.AcceptDirectAsync();
+        await fixture.OfferAsync(SmallSource);
+
+        await server.SendFileRequestAsync(refused.LocalEndPoint!);
+        await server.ExpectFileRefusalAsync();
+        var direct = await fixture.OpenFileAsync();
+        await fixture.ExpectOffsetAsync(direct);
+        var payload = new byte[] { 21, 34, 55, 89, 144, 233, 0, 1 };
+        await direct.WriteAsync(payload, fixture.Deadline);
+        await fixture.Download;
+        CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
+    }
+
+    private static TcpListener StartLoopbackListener()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return listener;
+    }
+
     private static Socket BindWithoutListening()
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
@@ -347,8 +499,8 @@ public sealed class SoulseekFileTransferProbeTests
 
         public string Root { get; } = Directory.CreateTempSubdirectory("spotifyseek-file-probe-").FullName;
         public string Destination => Path.Combine(Root, Title);
-        public TcpListener ControlListener { get; } = StartListener();
-        public TcpListener FileListener { get; } = StartListener();
+        public TcpListener ControlListener { get; } = StartLoopbackListener();
+        public TcpListener FileListener { get; } = StartLoopbackListener();
         public NetworkStream ControlWire => _peerControl!;
         public CancellationTokenSource Stop { get; }
         public CancellationToken Deadline => _deadline.Token;
@@ -429,7 +581,8 @@ public sealed class SoulseekFileTransferProbeTests
             await ExpectBytesAsync(ControlWire, ExpectedAllowed);
         }
 
-        public async Task<NetworkStream> OpenFileAsync(string peer = PeerName, string connectionType = "F", uint token = TransferToken)
+        public async Task<NetworkStream> OpenFileAsync(string peer = PeerName, string connectionType = "F",
+            uint? token = TransferToken)
         {
             _peerFile = new TcpClient(AddressFamily.InterNetwork);
             await _peerFile.ConnectAsync((IPEndPoint)FileListener.LocalEndpoint, Deadline);
@@ -441,13 +594,23 @@ public sealed class SoulseekFileTransferProbeTests
                 WriteText(writer, connectionType);
                 writer.Write(0xAABBCCDDU); // Deliberately distinct from the raw transfer token.
             });
-            var tokenBytes = new byte[sizeof(uint)];
-            BinaryPrimitives.WriteUInt32LittleEndian(tokenBytes, token);
             await wire.WriteAsync(init.AsMemory(0, 2), Deadline);
-            await wire.WriteAsync(init[2..].Concat(tokenBytes).ToArray(), Deadline);
+            var remainder = token is uint sentToken ? init[2..].Concat(EncodeToken(sentToken)).ToArray() : init[2..];
+            await wire.WriteAsync(remainder, Deadline);
             return wire;
         }
 
+        public Task SendFileTokenAsync(Stream wire, uint token) =>
+            wire.WriteAsync(EncodeToken(token), Deadline).AsTask();
+
+        private static byte[] EncodeToken(uint token)
+        {
+            var bytes = new byte[sizeof(uint)];
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes, token);
+            return bytes;
+        }
+
+        public Task ExpectFileCallbackAsync(Stream wire) => ExpectBytesAsync(wire, "05000000004C3A2B91");
         public Task ExpectOffsetAsync(Stream wire) => ExpectBytesAsync(wire, "0000000000000000");
         public Task WaitForProgressAsync() => _firstWrite.Task.WaitAsync(Deadline);
         public void CloseUploadSide() => _peerFile!.Client.Shutdown(SocketShutdown.Send);
@@ -478,13 +641,6 @@ public sealed class SoulseekFileTransferProbeTests
             CollectionAssert.AreEqual(expected, actual);
         }
 
-        private static TcpListener StartListener()
-        {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            return listener;
-        }
-
         public static byte[] Frame(Action<BinaryWriter> write)
         {
             using var stream = new MemoryStream();
@@ -511,8 +667,7 @@ public sealed class SoulseekFileTransferProbeTests
 
         public static async Task<ServerFixture> OpenAsync(CancellationToken deadline)
         {
-            using var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
+            using var listener = StartLoopbackListener();
             var client = new TcpClient(AddressFamily.InterNetwork);
             try
             {
@@ -543,6 +698,13 @@ public sealed class SoulseekFileTransferProbeTests
             TransferFixture.WriteText(writer, PeerName);
         });
 
+        public Task ExpectFileRefusalAsync() => ExpectFrameAsync(writer =>
+        {
+            writer.Write(1001U);
+            writer.Write(FileCallbackToken);
+            TransferFixture.WriteText(writer, PeerName);
+        });
+
         public Task SendAddressAsync(int port, uint address = 0x7F000001U) => SendFrameAsync(writer =>
         {
             writer.Write(3U);
@@ -557,6 +719,20 @@ public sealed class SoulseekFileTransferProbeTests
         {
             writer.Write(1001U);
             writer.Write(token);
+        });
+
+        public Task SendFileRequestAsync(EndPoint uploader, string peer = PeerName, string type = "F",
+            uint address = 0x7F000001U, uint callbackToken = FileCallbackToken, uint obfuscation = 0) => SendFrameAsync(writer =>
+        {
+            writer.Write(18U);
+            TransferFixture.WriteText(writer, peer);
+            TransferFixture.WriteText(writer, type);
+            writer.Write(address);
+            writer.Write((uint)((IPEndPoint)uploader).Port);
+            writer.Write(callbackToken);
+            writer.Write((byte)0);
+            writer.Write(obfuscation);
+            writer.Write(0U);
         });
 
         private Task SendFrameAsync(Action<BinaryWriter> write) =>
