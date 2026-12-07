@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using SpotifySeek.Native.Core;
 
 namespace SpotifySeek.Native.Tests.Transport;
 
@@ -101,15 +102,16 @@ internal static class SoulseekIndirectPeerProbe
     }
 
     public static async Task<TcpClient> ConnectAsync(
-        SoulseekTestRendezvous rendezvous, TcpListener listener, IPAddress expectedAddress, string expectedPeer,
-        CancellationToken cancellationToken)
+        SoulseekTestRendezvous rendezvous, TcpListener? listener, IPAddress expectedAddress, string expectedPeer,
+        CancellationToken cancellationToken, SoulseekIncomingConnections.Registration? callback = null)
     {
         var signalling = GetSignalling(rendezvous);
         if (!rendezvous.RegisterBeforeDirect)
             await RegisterAsync(signalling, rendezvous.ConnectionToken, expectedPeer, cancellationToken);
 
         using var race = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var incoming = AcceptCallbackAsync(listener, expectedAddress, rendezvous.ConnectionToken, race.Token);
+        var incoming = callback?.ClaimAsync(race.Token) ??
+            AcceptCallbackAsync(listener!, expectedAddress, rendezvous.ConnectionToken, race.Token);
         var refusal = WaitForRefusalAsync(signalling, rendezvous.ConnectionToken, race.Token);
         TcpClient? control = null;
         try

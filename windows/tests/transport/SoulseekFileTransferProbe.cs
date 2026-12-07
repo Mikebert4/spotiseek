@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using SpotifySeek.Native.Core;
 
 namespace SpotifySeek.Native.Tests.Transport;
 
@@ -13,12 +14,14 @@ internal static class SoulseekFileTransferProbe
     private const ulong MaximumFixtureBytes = 16 * 1024 * 1024;
 
     public static async Task DownloadAsync(
-        IPEndPoint peerEndpoint, TcpListener fileListener, string localUser,
+        IPEndPoint peerEndpoint, TcpListener? fileListener, string localUser,
         string expectedPeer, SoulseekPeerFile source, string destination, Action<long>? progress,
-        CancellationToken cancellationToken, SoulseekTestRendezvous? rendezvous = null)
+        CancellationToken cancellationToken, SoulseekTestRendezvous? rendezvous = null,
+        SoulseekIncomingConnections? sharedListener = null)
     {
-        if (!IPAddress.IsLoopback(peerEndpoint.Address) ||
-            fileListener.LocalEndpoint is not IPEndPoint fileEndpoint || !IPAddress.IsLoopback(fileEndpoint.Address))
+        if ((sharedListener is null) == (fileListener is null) || !IPAddress.IsLoopback(peerEndpoint.Address) ||
+            (sharedListener?.Endpoint ?? fileListener!.LocalEndpoint) is not IPEndPoint fileEndpoint ||
+            !IPAddress.IsLoopback(fileEndpoint.Address))
             throw new ArgumentException("The transfer probe is limited to loopback fixtures.");
         using var ownedFileListener = fileListener; // One dedicated listener per fixture transfer.
         if (source.Size is 0 or > MaximumFixtureBytes)
@@ -28,7 +31,7 @@ internal static class SoulseekFileTransferProbe
             throw new IOException("The destination already exists.");
 
         using var controlClient = await ConnectControlAsync(
-            peerEndpoint, ownedFileListener, localUser, expectedPeer, rendezvous, cancellationToken);
+            peerEndpoint, ownedFileListener, localUser, expectedPeer, rendezvous, sharedListener, cancellationToken);
         using var control = controlClient.GetStream();
         await SoulseekTestWire.WriteAsync(control, writer =>
         {
@@ -37,6 +40,7 @@ internal static class SoulseekFileTransferProbe
         }, cancellationToken);
 
         var token = await ReadUploadRequestAsync(control, source, cancellationToken);
+        using var registration = sharedListener?.ExpectFile(peerEndpoint.Address, expectedPeer, token);
         await SoulseekTestWire.WriteAsync(control, writer =>
         {
             writer.Write(TransferResponse);
@@ -45,16 +49,19 @@ internal static class SoulseekFileTransferProbe
         }, cancellationToken);
 
         using var fileClient = await OpenFileSocketAsync(
-            ownedFileListener, peerEndpoint.Address, expectedPeer, token, rendezvous, cancellationToken);
+            ownedFileListener, peerEndpoint.Address, expectedPeer, token, rendezvous, registration, cancellationToken);
         using var bytes = fileClient.GetStream();
         await bytes.WriteAsync(new byte[sizeof(ulong)], cancellationToken); // Start at offset zero.
         await ReceiveFileAsync(bytes, (long)source.Size, destinationPath, progress, cancellationToken);
     }
 
     private static async Task<TcpClient> ConnectControlAsync(
-        IPEndPoint endpoint, TcpListener listener, string localUser, string expectedPeer,
-        SoulseekTestRendezvous? rendezvous, CancellationToken cancellationToken)
+        IPEndPoint endpoint, TcpListener? listener, string localUser, string expectedPeer,
+        SoulseekTestRendezvous? rendezvous, SoulseekIncomingConnections? sharedListener,
+        CancellationToken cancellationToken)
     {
+        using var callback = rendezvous is null ? null :
+            sharedListener?.ExpectCallback(endpoint.Address, rendezvous.ConnectionToken);
         if (rendezvous is { RegisterBeforeDirect: true })
             endpoint = await SoulseekIndirectPeerProbe.RegisterAndResolveAsync(
                 rendezvous, endpoint.Address, expectedPeer, cancellationToken);
@@ -66,7 +73,7 @@ internal static class SoulseekFileTransferProbe
             {
                 direct.Dispose();
                 return await SoulseekIndirectPeerProbe.ConnectAsync(
-                    rendezvous, listener, endpoint.Address, expectedPeer, cancellationToken);
+                    rendezvous, listener, endpoint.Address, expectedPeer, cancellationToken, callback);
             }
 
             await SoulseekTestWire.WriteAsync(direct.GetStream(), writer =>
@@ -135,15 +142,15 @@ internal static class SoulseekFileTransferProbe
     }
 
     private static async Task<TcpClient> OpenFileSocketAsync(
-        TcpListener listener, IPAddress expectedAddress, string expectedPeer, uint transferToken,
-        SoulseekTestRendezvous? rendezvous, CancellationToken cancellationToken)
+        TcpListener? listener, IPAddress expectedAddress, string expectedPeer, uint transferToken,
+        SoulseekTestRendezvous? rendezvous, SoulseekIncomingConnections.Registration? registration,
+        CancellationToken cancellationToken)
     {
         if (rendezvous is null)
-            return await AcceptFileSocketAsync(listener, expectedAddress, expectedPeer, transferToken, cancellationToken);
+            return await WaitForDirectSocketAsync(cancellationToken);
 
         using var attempts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var direct = AcceptFileSocketAsync(listener, expectedAddress, expectedPeer, transferToken, attempts.Token,
-            allowOtherCandidates: true);
+        var direct = WaitForDirectSocketAsync(attempts.Token);
         var reverse = SoulseekIndirectPeerProbe.RespondToFileRequestAsync(
             rendezvous, expectedAddress, expectedPeer, transferToken, attempts.Token);
         var first = await Task.WhenAny(direct, reverse);
@@ -164,6 +171,10 @@ internal static class SoulseekFileTransferProbe
             try { (await other).Dispose(); }
             catch (Exception) { } // Preserve the selected operation's outcome.
         }
+
+        Task<TcpClient> WaitForDirectSocketAsync(CancellationToken token) =>
+            registration?.ClaimAsync(token) ?? AcceptFileSocketAsync(
+                listener!, expectedAddress, expectedPeer, transferToken, token, allowOtherCandidates: rendezvous is not null);
     }
 
     private static void ValidateFileInit(byte[] init, string expectedPeer)

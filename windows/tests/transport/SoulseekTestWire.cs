@@ -1,35 +1,22 @@
-using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using SpotifySeek.Native.Core;
 
 namespace SpotifySeek.Native.Tests.Transport;
 
 internal static class SoulseekTestWire
 {
     private const int MaximumFrameBytes = 1024 * 1024;
-    private const int MaximumTextBytes = 16 * 1024;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
     public static async Task ExpectFileTransferTokenAsync(Stream wire, uint expectedToken, CancellationToken cancellationToken)
     {
-        var token = new byte[sizeof(uint)];
-        await wire.ReadExactlyAsync(token, cancellationToken);
-        if (BinaryPrimitives.ReadUInt32LittleEndian(token) != expectedToken)
+        if (await SoulseekWireReader.ReadUInt32Async(wire, cancellationToken) != expectedToken)
             throw new InvalidDataException("The file connection has the wrong transfer token.");
     }
 
-    public static async Task<byte[]> ReadAsync(Stream wire, int minimumBodyLength, CancellationToken cancellationToken)
-    {
-        var header = new byte[sizeof(uint)];
-        await wire.ReadExactlyAsync(header, cancellationToken);
-        var length = BinaryPrimitives.ReadUInt32LittleEndian(header);
-        if (length < minimumBodyLength || length > MaximumFrameBytes)
-            throw new InvalidDataException("The peer sent an invalid frame length.");
-
-        var body = new byte[(int)length];
-        await wire.ReadExactlyAsync(body, cancellationToken);
-        return body;
-    }
+    public static Task<byte[]> ReadAsync(Stream wire, int minimumBodyLength, CancellationToken cancellationToken) =>
+        SoulseekWireReader.ReadFrameAsync(wire, minimumBodyLength, MaximumFrameBytes, cancellationToken);
 
     public static async Task WriteAsync(Stream wire, Action<BinaryWriter> writeBody, CancellationToken cancellationToken)
     {
@@ -61,15 +48,5 @@ internal static class SoulseekTestWire
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    public static string ReadText(BinaryReader reader)
-    {
-        var length = reader.ReadUInt32();
-        if (length > MaximumTextBytes || length > reader.BaseStream.Length - reader.BaseStream.Position)
-            throw new InvalidDataException("The peer string is truncated or exceeds its byte budget.");
-        try { return Utf8.GetString(reader.ReadBytes((int)length)); }
-        catch (DecoderFallbackException exception)
-        {
-            throw new InvalidDataException("The peer sent a string that is invalid UTF-8.", exception);
-        }
-    }
+    public static string ReadText(BinaryReader reader) => SoulseekWireReader.ReadText(reader);
 }

@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using SpotifySeek.Native.Core;
 
 namespace SpotifySeek.Native.Tests.Transport;
 
@@ -465,6 +466,59 @@ public sealed class SoulseekFileTransferProbeTests
         return listener;
     }
 
+    [TestMethod]
+    public async Task ConcurrentTransfersWithTheSameWireTokenReachTheirOwnFilesThroughOneListener()
+    {
+        await using var listener = new SoulseekIncomingConnections();
+        await using var first = new TransferFixture("fixture-first", listener);
+        await using var second = new TransferFixture("fixture-second", listener);
+        await Task.WhenAll(first.BeginAsync(SmallSource), second.BeginAsync(SmallSource));
+        await Task.WhenAll(first.OfferAsync(SmallSource), second.OfferAsync(SmallSource));
+
+        var secondWire = await second.OpenFileAsync();
+        var firstWire = await first.OpenFileAsync();
+        await Task.WhenAll(first.ExpectOffsetAsync(firstWire), second.ExpectOffsetAsync(secondWire));
+        var firstPayload = new byte[] { 2, 3, 5, 7, 11, 13, 17, 19 };
+        await firstWire.WriteAsync(firstPayload.AsMemory(0, 4), first.Deadline);
+        await first.WaitForProgressAsync();
+
+        var secondPayload = new byte[] { 1, 1, 2, 3, 5, 8, 13, 21 };
+        await secondWire.WriteAsync(secondPayload, second.Deadline);
+        await second.Download;
+        Assert.IsFalse(File.Exists(first.Destination));
+        Assert.HasCount(1, Directory.GetFiles(first.Root, "*.partial"));
+
+        await firstWire.WriteAsync(firstPayload.AsMemory(4), first.Deadline);
+        await first.Download;
+        CollectionAssert.AreEqual(firstPayload, await File.ReadAllBytesAsync(first.Destination, first.Deadline));
+        CollectionAssert.AreEqual(secondPayload, await File.ReadAllBytesAsync(second.Destination, second.Deadline));
+        await ExpectClosedAsync(firstWire, first.Deadline);
+        await ExpectClosedAsync(secondWire, second.Deadline);
+    }
+
+    [TestMethod]
+    public async Task ControlCallbackAndDirectFileCanUseTheSameTokenOnOneListener()
+    {
+        await using var listener = new SoulseekIncomingConnections();
+        await using var fixture = new TransferFixture(sharedListener: listener);
+        using var server = await ServerFixture.OpenAsync(fixture.Deadline);
+        using var refused = BindWithoutListening();
+        fixture.StartDownload(SmallSource, endpoint: (IPEndPoint)refused.LocalEndPoint!,
+            rendezvous: server.Rendezvous(registerBeforeDirect: false, TransferToken));
+        await server.ExpectRegistrationAsync(TransferToken);
+        await fixture.AcceptCallbackAsync(TransferToken);
+        await fixture.OfferAsync(SmallSource);
+
+        using (var replay = await fixture.OpenCallbackAsync(TransferToken))
+            await ExpectClosedAsync(replay, fixture.Deadline);
+        var file = await fixture.OpenFileAsync();
+        await fixture.ExpectOffsetAsync(file);
+        var payload = new byte[] { 4, 2, 16, 8, 32, 64, 128, 0 };
+        await file.WriteAsync(payload, fixture.Deadline);
+        await fixture.Download;
+        CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
+    }
+
     private static Socket BindWithoutListening()
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
@@ -493,6 +547,8 @@ public sealed class SoulseekFileTransferProbeTests
 
         private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(8));
         private readonly TaskCompletionSource _firstWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly string _peerName;
+        private readonly SoulseekIncomingConnections? _sharedListener;
         private NetworkStream? _peerControl;
         private TcpClient? _peerFile;
         private Task? _download;
@@ -507,18 +563,25 @@ public sealed class SoulseekFileTransferProbeTests
         public Task Download => _download ?? throw new InvalidOperationException("The fixture transfer has not started.");
         public List<long> Progress { get; } = new();
 
-        public TransferFixture() => Stop = CancellationTokenSource.CreateLinkedTokenSource(_deadline.Token);
+        public TransferFixture(string peerName = PeerName, SoulseekIncomingConnections? sharedListener = null)
+        {
+            _peerName = peerName;
+            _sharedListener = sharedListener;
+            Stop = CancellationTokenSource.CreateLinkedTokenSource(_deadline.Token);
+        }
+
+        private IPEndPoint FileEndpoint => _sharedListener?.Endpoint ?? (IPEndPoint)FileListener.LocalEndpoint;
 
         public void StartDownload(SoulseekPeerFile source, bool cancelAtFinalWrite = false, IPEndPoint? endpoint = null,
             SoulseekTestRendezvous? rendezvous = null)
         {
             _download = SoulseekFileTransferProbe.DownloadAsync(endpoint ?? (IPEndPoint)ControlListener.LocalEndpoint,
-                FileListener, "fixture-client", PeerName, source, Destination, received =>
+                _sharedListener is null ? FileListener : null, "fixture-client", _peerName, source, Destination, received =>
                 {
                     Progress.Add(received);
                     _firstWrite.TrySetResult();
                     if (cancelAtFinalWrite && received == (long)source.Size) Stop.Cancel();
-                }, Stop.Token, rendezvous);
+                }, Stop.Token, rendezvous, _sharedListener);
         }
 
         public async Task BeginAsync(SoulseekPeerFile source, bool cancelAtFinalWrite = false)
@@ -540,7 +603,7 @@ public sealed class SoulseekFileTransferProbeTests
             var client = new TcpClient(AddressFamily.InterNetwork);
             try
             {
-                await client.ConnectAsync((IPEndPoint)FileListener.LocalEndpoint, Deadline);
+                await client.ConnectAsync(FileEndpoint, Deadline);
                 var frame = Frame(writer =>
                 {
                     writer.Write((byte)0);
@@ -581,16 +644,16 @@ public sealed class SoulseekFileTransferProbeTests
             await ExpectBytesAsync(ControlWire, ExpectedAllowed);
         }
 
-        public async Task<NetworkStream> OpenFileAsync(string peer = PeerName, string connectionType = "F",
+        public async Task<NetworkStream> OpenFileAsync(string? peer = null, string connectionType = "F",
             uint? token = TransferToken)
         {
             _peerFile = new TcpClient(AddressFamily.InterNetwork);
-            await _peerFile.ConnectAsync((IPEndPoint)FileListener.LocalEndpoint, Deadline);
+            await _peerFile.ConnectAsync(FileEndpoint, Deadline);
             var wire = _peerFile.GetStream();
             var init = Frame(writer =>
             {
                 writer.Write((byte)1);
-                WriteText(writer, peer);
+                WriteText(writer, peer ?? _peerName);
                 WriteText(writer, connectionType);
                 writer.Write(0xAABBCCDDU); // Deliberately distinct from the raw transfer token.
             });
@@ -681,13 +744,13 @@ public sealed class SoulseekFileTransferProbeTests
             }
         }
 
-        public SoulseekTestRendezvous Rendezvous(bool registerBeforeDirect) =>
-            new(client, ConnectionToken, registerBeforeDirect);
+        public SoulseekTestRendezvous Rendezvous(bool registerBeforeDirect, uint token = ConnectionToken) =>
+            new(client, token, registerBeforeDirect);
 
-        public Task ExpectRegistrationAsync() => ExpectFrameAsync(writer =>
+        public Task ExpectRegistrationAsync(uint token = ConnectionToken) => ExpectFrameAsync(writer =>
         {
             writer.Write(18U);
-            writer.Write(ConnectionToken);
+            writer.Write(token);
             TransferFixture.WriteText(writer, PeerName);
             TransferFixture.WriteText(writer, "P");
         });
