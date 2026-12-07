@@ -24,14 +24,49 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
             ObjectDisposedException.ThrowIf(_shutdown is not null, this);
             if (_jobs.Any(other => other.IsActive && other.Playlist.Id == playlist.Id))
                 throw new InvalidOperationException("This playlist already has a running batch.");
-            var job = new Job(playlist, tracks);
-            _jobs.AddFirst(job);
-            if (job.IsActive)
-                job.Completion = Task.Run(() => RunAsync(job, parallelism));
-            else
-                RememberFinishedJob(job);
-            return job.Snapshot();
+            return StartLocked(playlist, tracks, parallelism);
         }
+    }
+
+    public IReadOnlyList<SpotifyWorkerMatchReview> ReadReviews() => batch.MatchReviews.ReadSnapshots();
+
+    public SpotifyWorkerJobSnapshot ApproveReview(string reviewId, string candidateId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(candidateId);
+        return StartReview(new(reviewId, candidateId));
+    }
+
+    public SpotifyWorkerJobSnapshot RejectReview(string reviewId) => StartReview(new(reviewId, null));
+
+    private SpotifyWorkerJobSnapshot StartReview(SpotifyNativeReviewDecision decision)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(decision.ReviewId);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
+            if (_jobs.Any(job => job.IsActive && job.ReviewId == decision.ReviewId))
+                throw new InvalidOperationException("This song is already being checked.");
+            var review = batch.MatchReviews.Read(decision.ReviewId)
+                ?? throw new InvalidOperationException("This review has already been handled.");
+            if (decision.CandidateId is { } candidate && !review.Candidates.Any(item => item.Id == candidate))
+                throw new ArgumentException("Choose one of the saved suggestions.", nameof(decision));
+            var playlist = new SpotifyPlaylist(review.PlaylistId, review.PlaylistName, string.Empty, false, null);
+            var request = new SpotifyTrackSearchRequest(review.Track.ToSearchTrack(), review.Preference, ForceFresh: true);
+            var track = new SpotifyNativeJobTrack(review.Track.Uri, new(request, Identity: review.Identity, Review: decision));
+            return StartLocked(playlist, [track], 1, decision.ReviewId);
+        }
+    }
+
+    private SpotifyWorkerJobSnapshot StartLocked(SpotifyPlaylist playlist, IReadOnlyList<SpotifyNativeJobTrack> tracks,
+        int parallelism, string? reviewId = null)
+    {
+        var job = new Job(playlist, tracks, reviewId);
+        _jobs.AddFirst(job);
+        if (job.IsActive)
+            job.Completion = Task.Run(() => RunAsync(job, parallelism));
+        else
+            RememberFinishedJob(job);
+        return job.Snapshot();
     }
 
     public SpotifyWorkerJobSnapshot? Read(string id)
@@ -155,7 +190,7 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
                 _ when result.Error?.Code == "NOT_FOUND" => ("not_found", null, result.Error.Message),
                 _ => ("failed", null, result.Error?.Message ?? "This song did not finish.")
             };
-            job.Rows[index] = job.Rows[index] with { State = state, Percent = percent, Message = message };
+            job.Rows[index] = job.Rows[index] with { State = state, Percent = percent, Message = message, ReviewId = result.ReviewId };
             job.Finished[index] = true;
             job.Processed++;
         }
@@ -186,11 +221,12 @@ internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch
         }
     }
 
-    private sealed class Job(SpotifyPlaylist playlist, IReadOnlyList<SpotifyNativeJobTrack> tracks)
+    private sealed class Job(SpotifyPlaylist playlist, IReadOnlyList<SpotifyNativeJobTrack> tracks, string? reviewId)
     {
         public string Id { get; } = Guid.NewGuid().ToString("N");
         public SpotifyPlaylist Playlist { get; } = playlist;
-        public SpotifyNativeDownloadItem[] Items { get; } = tracks.Select(track => track.Item).ToArray();
+        public string? ReviewId { get; } = reviewId;
+        public SpotifyNativeDownloadItem[] Items { get; } = tracks.Select(track => track.Item with { Playlist = playlist }).ToArray();
         public SpotifyWorkerTrackStatus[] Rows { get; } = tracks.Select((track, index) =>
             new SpotifyWorkerTrackStatus(index.ToString(CultureInfo.InvariantCulture), "queued", null, string.Empty, Uri: track.Uri)).ToArray();
         public bool[] Finished { get; } = new bool[tracks.Count];

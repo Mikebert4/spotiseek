@@ -5,11 +5,11 @@ namespace SpotifySeek.Native.Core;
 
 internal sealed record SpotifyNativeDownloadItem(
     SpotifyTrackSearchRequest Search, Func<SoulseekTrackSource, string>? ResolveDestination = null,
-    SpotifyNativeDownloadIdentity? Identity = null);
+    SpotifyNativeDownloadIdentity? Identity = null, SpotifyPlaylist? Playlist = null, SpotifyNativeReviewDecision? Review = null);
 
 internal sealed record SpotifyNativeDownloadResult(
     SpotifyDownloadFileStatus? Receipt, int Attempts, SpotifyTrackSearchOutcome? Search, SpotifyTrackSearchError? Error,
-    string? Path = null);
+    string? Path = null, string? ReviewId = null);
 
 internal sealed record SpotifyNativeDownloadProgress(
     int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer, double? ExpectedBytes = null);
@@ -36,6 +36,9 @@ internal sealed class SpotifyNativeDownloadBatch(
     SpotifyTrackSearchCoordinator search, SoulseekDownloadAttempt download,
     SoulseekTransferTiming? timing = null, TimeProvider? timeProvider = null, SpotifyNativeDownloadHistory? history = null)
 {
+    public SpotifyNativeMatchReviews MatchReviews => history?.MatchReviews
+        ?? throw new InvalidOperationException("Match reviews require an owned history store.");
+
     private const int MaximumAttempts = 4;
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _reservedSources = new(StringComparer.OrdinalIgnoreCase);
 
@@ -118,38 +121,100 @@ internal sealed class SpotifyNativeDownloadBatch(
         if (item.Identity is not { } identity) return RunItemAsync(item, budget, report, cancellationToken);
         var store = history ?? throw new InvalidOperationException("A library download requires an owned history store.");
         var preference = item.Search.PreferredFormat;
-        return store.WithTrackAsync(identity.Uri, preference, async () =>
-        {
-            SpotifyDownloadReuseResult? reused;
-            try { reused = await store.ReuseAsync(identity, item.Search, cancellationToken).ConfigureAwait(false); }
-            catch (SpotifyRejectedDownloadException error)
-            {
-                return new SpotifyNativeDownloadResult(null, 0, null, new("WRONG_VERSION_PRESENT", error.Message));
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                return new SpotifyNativeDownloadResult(null, 0, null, new("FILE_ERROR", error.Message));
-            }
-            if (reused is not null) return new(reused.Status, 0, null, null, reused.Path);
+        return store.WithTrackAsync(identity.Uri, preference,
+            () => RunLibraryItemAsync(store, item, identity, budget, report, cancellationToken), cancellationToken);
+    }
 
-            var completed = await RunItemAsync(item, budget, report, cancellationToken).ConfigureAwait(false);
-            if (completed.Path is not { } destination || completed.Receipt is not { } status) return completed;
-            try
+    private async Task<SpotifyNativeDownloadResult> RunLibraryItemAsync(SpotifyNativeDownloadHistory historyStore,
+        SpotifyNativeDownloadItem item, SpotifyNativeDownloadIdentity identity, SoulseekTransferBudget budget,
+        Action<SpotifyNativeDownloadProgress> report, CancellationToken cancellationToken)
+    {
+        SpotifyNativeMatchReviews? reviews = null;
+        SoulseekTrackSource? approved = null;
+        try
+        {
+            if (item.Playlist is not null) reviews = historyStore.MatchReviews;
+            if (item.Review is { } decision)
             {
-                var match = status == SpotifyDownloadFileStatus.Downloaded ? completed.Search : null;
-                await store.RecordCompletedAsync(identity.Uri, preference, destination, match?.SelectedSource,
-                    match?.Match, status == SpotifyDownloadFileStatus.Exists ? item.Search : null).ConfigureAwait(false);
-                return completed;
+                var pending = reviews?.Read(decision.ReviewId);
+                if (pending is null) return Failed("REVIEW_HANDLED", "This review has already been handled.");
+                if (decision.CandidateId is { } id)
+                {
+                    approved = pending.Candidates.FirstOrDefault(candidate => candidate.Id == id)?.Source.ToSearchSource();
+                    if (approved is null) return Failed("REVIEW_HANDLED", "This suggestion is no longer available.");
+                }
+                else if (!await reviews!.RejectAsync(decision.ReviewId, cancellationToken).ConfigureAwait(false))
+                    return Failed("REVIEW_HANDLED", "This review has already been handled.");
             }
-            catch (SpotifyRejectedDownloadException error)
+            if (reviews is not null)
+                item = item with { Search = item.Search with
+                {
+                    Feedback = reviews.ReadFeedback(identity.Uri),
+                    ApprovedSource = approved,
+                    RequireApprovedSource = approved is not null
+                } };
+        }
+        catch (Exception error) when (IsReviewFailure(error)) { return ReviewFailure(); }
+
+        var request = item.Search;
+        SpotifyNativeDownloadResult completed;
+        try
+        {
+            var reused = await historyStore.ReuseAsync(identity, request, cancellationToken).ConfigureAwait(false);
+            if (reused is not null) completed = new(reused.Status, 0, null, null, reused.Path);
+            else
             {
-                return completed with { Receipt = null, Error = new("WRONG_VERSION_PRESENT", error.Message) };
+                var pending = item.Review is null ? reviews?.Find(identity, request.PreferredFormat) : null;
+                completed = pending is null
+                    ? await RunItemAsync(item, budget, report, cancellationToken).ConfigureAwait(false)
+                    : Failed("MATCH_REVIEW", "A possible match needs checking.") with { ReviewId = pending.Id };
+                if (completed.Path is { } destination && completed.Receipt is { } status)
+                {
+                    var match = status == SpotifyDownloadFileStatus.Downloaded ? completed.Search : null;
+                    try
+                    {
+                        await historyStore.RecordCompletedAsync(identity.Uri, request.PreferredFormat, destination, match?.SelectedSource,
+                            match?.Match, status == SpotifyDownloadFileStatus.Exists ? request : null).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (error is not SpotifyRejectedDownloadException && (error is IOException or UnauthorizedAccessException))
+                    {
+                        return completed with { Error = new("HISTORY_ERROR", error.Message) };
+                    }
+                }
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        }
+        catch (SpotifyRejectedDownloadException error) { return Failed("WRONG_VERSION_PRESENT", error.Message); }
+        catch (InvalidDataException) { return ReviewFailure(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return Failed("FILE_ERROR", error.Message); }
+
+        if (reviews is null) return completed;
+        try
+        {
+            if (completed.Error?.Code == "MATCH_REVIEW" && completed.Search is { Candidates.Count: > 0 } result)
             {
-                return completed with { Error = new("HISTORY_ERROR", error.Message) };
+                var id = await reviews.SaveReviewAsync(identity, request, item.Playlist!, result.Candidates, cancellationToken)
+                    .ConfigureAwait(false);
+                return completed with { ReviewId = id };
             }
-        }, cancellationToken);
+            if (approved is not null && completed.Receipt is not null)
+            {
+                var selected = completed.Receipt == SpotifyDownloadFileStatus.Downloaded ? completed.Search?.SelectedSource : null;
+                if (selected is null && completed.Path is { } recordedPath)
+                    selected = await historyStore.ReadRecordedSourceAsync(identity.Uri, request.PreferredFormat, recordedPath)
+                        .ConfigureAwait(false);
+                var endorsed = selected is not null && SpotifyTrackMatcher.SameSourceVersion(selected, approved) ? selected : null;
+                await reviews.CompleteApprovalAsync(item.Review!.ReviewId, endorsed).ConfigureAwait(false);
+            }
+            return completed;
+        }
+        catch (Exception error) when (IsReviewFailure(error))
+        {
+            return completed with { Error = ReviewFailure().Error };
+        }
+
+        static SpotifyNativeDownloadResult Failed(string code, string message) => new(null, 0, null, new(code, message));
+        static SpotifyNativeDownloadResult ReviewFailure() => Failed("REVIEW_ERROR", "Could not read or save the match review.");
+        static bool IsReviewFailure(Exception error) => error is IOException or UnauthorizedAccessException or InvalidDataException;
     }
 
     private async Task<SpotifyNativeDownloadResult> RunItemAsync(
@@ -250,7 +315,7 @@ internal sealed class SpotifyNativeDownloadBatch(
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var failure = PeerFailure(error)!;
-                if (attempts >= MaximumAttempts || string.IsNullOrWhiteSpace(source.User))
+                if (original.RequireApprovedSource || attempts >= MaximumAttempts || string.IsNullOrWhiteSpace(source.User))
                     return Failed(failure);
                 excluded.Add(source.User.Trim());
                 context = context with { LastError = failure };

@@ -17,7 +17,8 @@ public sealed record SpotifyTrackSearchRequest(
     SpotifyTrackSearchContext? Context = null,
     bool ForceFresh = false,
     SoulseekTrackSource? ApprovedSource = null,
-    TimeSpan? MaximumSearchDuration = null);
+    TimeSpan? MaximumSearchDuration = null,
+    bool RequireApprovedSource = false);
 
 public sealed record SpotifyTrackSearchProgress(
     string State,
@@ -144,8 +145,10 @@ public sealed class SpotifyTrackSearchCoordinator
             var approved = request.ApprovedSource is null
                 ? null
                 : ReviewRanked().FirstOrDefault(item => item.Source.SlotsAvailable && item.Score >= 60
-                    && SpotifyTrackMatcher.SourceKey(item.Source) == SpotifyTrackMatcher.SourceKey(request.ApprovedSource));
-            return approved ?? automaticWithSlots.FirstOrDefault(item => item.AutoDownloadEligible);
+                    && (request.RequireApprovedSource
+                        ? SpotifyTrackMatcher.SameSourceVersion(item.Source, request.ApprovedSource)
+                        : SpotifyTrackMatcher.SourceKey(item.Source) == SpotifyTrackMatcher.SourceKey(request.ApprovedSource)));
+            return request.RequireApprovedSource ? approved : approved ?? automaticWithSlots.FirstOrDefault(item => item.AutoDownloadEligible);
         }
 
         SpotifyTrackSearchOutcome Selected(TrackMatchScore score, string? query = null)
@@ -301,6 +304,9 @@ public sealed class SpotifyTrackSearchCoordinator
                     elapsed, false, code));
             }
         }
+
+        if (request.RequireApprovedSource)
+            return Failed("APPROVED_SOURCE_UNAVAILABLE", "The approved source is unavailable. The review is still open.", [], false);
 
         var shortlist = Ranked();
         var candidates = shortlist.Where(item => item.Source.SlotsAvailable).Take(3).ToArray();

@@ -141,6 +141,9 @@ public static class SpotifyTrackMatcher
     public static string Signature(SoulseekTrackSource source) =>
         $"{Normalise(Basename(source.File))}|{source.Size.ToString("0", CultureInfo.InvariantCulture)}|{Math.Floor((source.DurationSeconds ?? 0) + 0.5).ToString(CultureInfo.InvariantCulture)}";
 
+    internal static bool SameSourceVersion(SoulseekTrackSource left, SoulseekTrackSource right) =>
+        SourceKey(left) == SourceKey(right) && Signature(left) == Signature(right);
+
     public static double Similarity(string? left, string? right)
     {
         var a = left ?? string.Empty;
