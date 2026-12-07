@@ -502,8 +502,17 @@ public sealed class SoulseekSearchSessionTests
             Assert.AreEqual(Path.Combine(library.Music, "LUCØ - Superstar.mp3"), completed.Path);
             CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(completed.Path!, fixture.Deadline));
             Assert.IsTrue(File.Exists(library.Paths.DownloadHistory));
-            var reused = await history.ReuseAsync(item.Identity!, item.Search, fixture.Deadline);
-            Assert.AreEqual(SpotifyDownloadFileStatus.Exists, reused?.Status);
+            await using var jobs = new SpotifyNativeDownloadJobs(batch);
+            var playlist = new SpotifyPlaylist("loopback-playlist", "Loopback playlist", "fixture", false, 1);
+            var repeat = jobs.Start(playlist, [new(uri, item)], 1);
+            var snapshot = await new SpotifyWorkerJobMonitor(TimeSpan.FromMilliseconds(5))
+                .WaitForCompletionAsync(repeat, (id, _) => Task.FromResult(jobs.Read(id)),
+                    cancellationToken: fixture.Deadline);
+            Assert.AreEqual("completed", snapshot.State);
+            Assert.AreEqual(1, snapshot.Processed);
+            Assert.AreEqual("exists", snapshot.Tracks.Single().State);
+            Assert.AreEqual(100, snapshot.Tracks.Single().Percent);
+            CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(completed.Path!, fixture.Deadline));
         }
 
         await fixture.ExpectClosedAsync(file.Wire);

@@ -1,0 +1,214 @@
+using System.Globalization;
+
+namespace SpotifySeek.Native.Core;
+
+// The desktop can poll these same snapshots regardless of which engine owns the job.
+internal sealed record SpotifyNativeJobTrack(string Uri, SpotifyNativeDownloadItem Item);
+
+internal sealed class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBatch batch, TimeProvider? timeProvider = null) : IAsyncDisposable
+{
+    private const int RecentFinishedJobs = 20;
+    private static readonly TimeSpan FinalPollWindow = TimeSpan.FromMinutes(1);
+    private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
+    private readonly object _gate = new();
+    private readonly LinkedList<Job> _jobs = new();
+    private readonly Queue<(Job Job, long Timestamp)> _finishedJobs = new();
+    private Task? _shutdown;
+
+    public SpotifyWorkerJobSnapshot Start(
+        SpotifyPlaylist playlist, IReadOnlyList<SpotifyNativeJobTrack> tracks, int parallelism)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
+            if (_jobs.Any(other => other.IsActive && other.Playlist.Id == playlist.Id))
+                throw new InvalidOperationException("This playlist already has a running batch.");
+            var job = new Job(playlist, tracks);
+            _jobs.AddFirst(job);
+            if (job.IsActive)
+                job.Completion = Task.Run(() => RunAsync(job, parallelism));
+            else
+                RememberFinishedJob(job);
+            return job.Snapshot();
+        }
+    }
+
+    public SpotifyWorkerJobSnapshot? Read(string id)
+    {
+        lock (_gate)
+        {
+            TrimFinishedJobs();
+            return _jobs.FirstOrDefault(job => job.Id == id)?.Snapshot();
+        }
+    }
+
+    public IReadOnlyList<SpotifyWorkerJobSnapshot> ReadRecent()
+    {
+        lock (_gate)
+        {
+            TrimFinishedJobs();
+            return _jobs.Select(job => job.Snapshot()).ToArray();
+        }
+    }
+
+    public bool Cancel(string id)
+    {
+        lock (_gate)
+        {
+            var job = _jobs.FirstOrDefault(job => job.Id == id);
+            if (job is null || !job.IsActive) return false;
+            job.RequestCancellation();
+            return true;
+        }
+    }
+
+    private async Task RunAsync(Job job, int parallelism)
+    {
+        var failure = false;
+        var stop = job.Stop!;
+        try
+        {
+            await batch.RunAsync(job.Items, parallelism, (index, progress) => UpdateProgress(job, index, progress),
+                stop.Token, (index, result) => UpdateResult(job, index, result)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception) { failure = true; }
+
+        Task? cancellation;
+        lock (_gate)
+        {
+            cancellation = job.Cancellation;
+            if (cancellation is null)
+            {
+                Finish();
+                return;
+            }
+        }
+
+        try { await cancellation.ConfigureAwait(false); }
+        catch (Exception) { failure = true; }
+        lock (_gate) Finish();
+
+        void Finish()
+        {
+            stop.Dispose();
+            job.State = failure ? "failed" : job.Processed == job.Rows.Length ? "completed" : "cancelled";
+            for (var index = 0; index < job.Rows.Length; index++)
+            {
+                if (job.Finished[index]) continue;
+                job.Rows[index] = job.Rows[index] with
+                {
+                    State = job.State,
+                    Percent = null,
+                    Message = failure ? "The batch stopped before this song could be processed." : string.Empty
+                };
+            }
+            RememberFinishedJob(job);
+        }
+    }
+
+    private void UpdateProgress(Job job, int index, SpotifyNativeDownloadProgress progress)
+    {
+        lock (_gate)
+        {
+            if (job.State != "running" || job.Finished[index]) return;
+            var row = job.Rows[index];
+            if (progress.Transfer is { } transfer)
+            {
+                var percent = progress.ExpectedBytes is > 0 and < double.PositiveInfinity
+                    ? (int)Math.Clamp(100d * transfer.ReceivedBytes / progress.ExpectedBytes.Value, 0, 99)
+                    : (int?)null;
+                job.Rows[index] = row with
+                {
+                    State = "downloading",
+                    Percent = percent,
+                    Message = transfer.Finishing ? "Final finishing window." : string.Empty
+                };
+            }
+            else if (progress.Search is { } search)
+            {
+                job.Rows[index] = row with
+                {
+                    State = "searching",
+                    Percent = null,
+                    Message = search.Queued ? "Waiting for a search slot." : string.Empty
+                };
+            }
+        }
+    }
+
+    private void UpdateResult(Job job, int index, SpotifyNativeDownloadResult result)
+    {
+        lock (_gate)
+        {
+            if (job.Finished[index]) return;
+            var (state, percent, message) = result.Receipt switch
+            {
+                SpotifyDownloadFileStatus.Downloaded => ("complete", (int?)100, result.Error?.Message ?? string.Empty),
+                SpotifyDownloadFileStatus.Exists => ("exists", (int?)100, result.Error?.Message ?? string.Empty),
+                SpotifyDownloadFileStatus.Copied => ("copied", (int?)100, result.Error?.Message ?? string.Empty),
+                SpotifyDownloadFileStatus.ExistsElsewhere => ("exists_elsewhere", null, "Kept in its existing folder."),
+                _ when result.Error?.Code == "MATCH_REVIEW"
+                    => ("needs_review", null, "A possible match needs checking."),
+                _ when result.Error?.Code == "WRONG_VERSION_PRESENT" => ("wrong_version", null, result.Error.Message),
+                _ when result.Error?.Code == "NOT_FOUND" => ("not_found", null, result.Error.Message),
+                _ => ("failed", null, result.Error?.Message ?? "This song did not finish.")
+            };
+            job.Rows[index] = job.Rows[index] with { State = state, Percent = percent, Message = message };
+            job.Finished[index] = true;
+            job.Processed++;
+        }
+    }
+
+    private void RememberFinishedJob(Job job)
+    {
+        _finishedJobs.Enqueue((job, _time.GetTimestamp()));
+        TrimFinishedJobs();
+    }
+
+    private void TrimFinishedJobs()
+    {
+        while (_finishedJobs.Count > RecentFinishedJobs &&
+               _time.GetElapsedTime(_finishedJobs.Peek().Timestamp) >= FinalPollWindow)
+            _jobs.Remove(_finishedJobs.Dequeue().Job);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_shutdown is not null) return new(_shutdown);
+            var jobs = _jobs.Where(job => job.IsActive).ToArray();
+            foreach (var job in jobs) job.RequestCancellation();
+            _shutdown = Task.WhenAll(jobs.Select(job => job.Completion));
+            return new(_shutdown);
+        }
+    }
+
+    private sealed class Job(SpotifyPlaylist playlist, IReadOnlyList<SpotifyNativeJobTrack> tracks)
+    {
+        public string Id { get; } = Guid.NewGuid().ToString("N");
+        public SpotifyPlaylist Playlist { get; } = playlist;
+        public SpotifyNativeDownloadItem[] Items { get; } = tracks.Select(track => track.Item).ToArray();
+        public SpotifyWorkerTrackStatus[] Rows { get; } = tracks.Select((track, index) =>
+            new SpotifyWorkerTrackStatus(index.ToString(CultureInfo.InvariantCulture), "queued", null, string.Empty, Uri: track.Uri)).ToArray();
+        public bool[] Finished { get; } = new bool[tracks.Count];
+        public string State { get; set; } = tracks.Count == 0 ? "completed" : "running";
+        public bool IsActive => State is "running" or "cancelling";
+        public int Processed { get; set; }
+        public CancellationTokenSource? Stop { get; } = tracks.Count == 0 ? null : new();
+        public Task? Cancellation { get; private set; }
+        public Task Completion { get; set; } = Task.CompletedTask;
+
+        public void RequestCancellation()
+        {
+            if (State != "running") return;
+            State = "cancelling";
+            Cancellation = Stop!.CancelAsync();
+        }
+
+        public SpotifyWorkerJobSnapshot Snapshot() =>
+            new(Id, Playlist.Id, Playlist.Name, State, Rows.Length, Processed, (SpotifyWorkerTrackStatus[])Rows.Clone());
+    }
+}

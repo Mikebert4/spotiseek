@@ -12,7 +12,7 @@ internal sealed record SpotifyNativeDownloadResult(
     string? Path = null);
 
 internal sealed record SpotifyNativeDownloadProgress(
-    int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer);
+    int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer, double? ExpectedBytes = null);
 
 internal enum SoulseekPeerFailure
 {
@@ -41,7 +41,8 @@ internal sealed class SpotifyNativeDownloadBatch(
 
     public async Task<IReadOnlyList<SpotifyNativeDownloadResult>> RunAsync(
         IReadOnlyList<SpotifyNativeDownloadItem> items, int parallelism,
-        Action<int, SpotifyNativeDownloadProgress>? onProgress = null, CancellationToken cancellationToken = default)
+        Action<int, SpotifyNativeDownloadProgress>? onProgress = null, CancellationToken cancellationToken = default,
+        Action<int, SpotifyNativeDownloadResult>? onResult = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
         cancellationToken.ThrowIfCancellationRequested();
@@ -83,7 +84,10 @@ internal sealed class SpotifyNativeDownloadBatch(
                 }
                 try
                 {
-                    results[index] = await RunWithHistoryAsync(items[index], budget, Report, token).ConfigureAwait(false);
+                    var result = await RunWithHistoryAsync(items[index], budget, Report, token).ConfigureAwait(false);
+                    results[index] = result;
+                    try { onResult?.Invoke(index, result); }
+                    catch (Exception) { } // Display observers do not own the result.
                 }
                 finally
                 {
@@ -232,10 +236,15 @@ internal sealed class SpotifyNativeDownloadBatch(
                     return new(SpotifyDownloadFileStatus.Exists, attempts, found, null, destination);
                 attempts++;
                 attemptStarted = true;
-                var receipt = await budget.RunAttemptAsync(token => download(source, destination, budget,
-                    _ => report(new(attempts, null, budget.Status)), token, item.Identity is null ? null : history?.Partials),
-                    cancellationToken).ConfigureAwait(false);
+                var receipt = await budget.RunAttemptAsync(token =>
+                {
+                    ReportTransfer();
+                    return download(source, destination, budget, _ => ReportTransfer(), token,
+                        item.Identity is null ? null : history?.Partials);
+                }, cancellationToken).ConfigureAwait(false);
                 return new(receipt, attempts, found, null, destination);
+
+                void ReportTransfer() => report(new(attempts, null, budget.Status, source.Size));
             }
             catch (Exception error) when (attemptStarted && PeerFailure(error) is not null)
             {
