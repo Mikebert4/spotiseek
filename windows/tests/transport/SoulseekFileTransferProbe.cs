@@ -4,7 +4,7 @@ using System.Net.Sockets;
 
 namespace SpotifySeek.Native.Tests.Transport;
 
-// Test-only direct peer transfer. The scripted uploader supplies a separate file connection.
+// Test-only peer transfer. The scripted uploader supplies a separate file connection.
 internal static class SoulseekFileTransferProbe
 {
     private const byte PeerInit = 1;
@@ -16,7 +16,7 @@ internal static class SoulseekFileTransferProbe
     public static async Task DownloadAsync(
         IPEndPoint peerEndpoint, TcpListener fileListener, string localUser,
         string expectedPeer, SoulseekPeerFile source, string destination, Action<long>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SoulseekTestRendezvous? rendezvous = null)
     {
         if (!IPAddress.IsLoopback(peerEndpoint.Address) ||
             fileListener.LocalEndpoint is not IPEndPoint fileEndpoint || !IPAddress.IsLoopback(fileEndpoint.Address))
@@ -28,16 +28,9 @@ internal static class SoulseekFileTransferProbe
         if (File.Exists(destinationPath))
             throw new IOException("The destination already exists.");
 
-        using var controlClient = new TcpClient(peerEndpoint.AddressFamily);
-        await controlClient.ConnectAsync(peerEndpoint, cancellationToken);
+        using var controlClient = await ConnectControlAsync(
+            peerEndpoint, ownedFileListener, localUser, expectedPeer, rendezvous, cancellationToken);
         using var control = controlClient.GetStream();
-        await SoulseekTestWire.WriteAsync(control, writer =>
-        {
-            writer.Write(PeerInit);
-            SoulseekTestWire.WriteText(writer, localUser);
-            SoulseekTestWire.WriteText(writer, "P");
-            writer.Write(0U);
-        }, cancellationToken);
         await SoulseekTestWire.WriteAsync(control, writer =>
         {
             writer.Write(QueueUpload);
@@ -52,12 +45,44 @@ internal static class SoulseekFileTransferProbe
             writer.Write((byte)1);
         }, cancellationToken);
 
-        using var fileClient = await ownedFileListener.AcceptTcpClientAsync(cancellationToken);
-        if (fileClient.Client.RemoteEndPoint is not IPEndPoint remote || !remote.Address.Equals(peerEndpoint.Address))
-            throw new InvalidDataException("The file connection came from an unexpected address.");
+        using var fileClient = await AcceptFileSocketAsync(
+            ownedFileListener, peerEndpoint.Address, expectedPeer, token, cancellationToken);
         using var bytes = fileClient.GetStream();
-        await AcceptFileConnectionAsync(bytes, expectedPeer, token, cancellationToken);
         await ReceiveFileAsync(bytes, (long)source.Size, destinationPath, progress, cancellationToken);
+    }
+
+    private static async Task<TcpClient> ConnectControlAsync(
+        IPEndPoint endpoint, TcpListener listener, string localUser, string expectedPeer,
+        SoulseekTestRendezvous? rendezvous, CancellationToken cancellationToken)
+    {
+        if (rendezvous is { RegisterBeforeDirect: true })
+            endpoint = await SoulseekIndirectPeerProbe.RegisterAndResolveAsync(
+                rendezvous, endpoint.Address, expectedPeer, cancellationToken);
+        var direct = new TcpClient(endpoint.AddressFamily);
+        try
+        {
+            try { await direct.ConnectAsync(endpoint, cancellationToken); }
+            catch (SocketException error) when (rendezvous is not null && error.SocketErrorCode == SocketError.ConnectionRefused)
+            {
+                direct.Dispose();
+                return await SoulseekIndirectPeerProbe.ConnectAsync(
+                    rendezvous, listener, endpoint.Address, expectedPeer, cancellationToken);
+            }
+
+            await SoulseekTestWire.WriteAsync(direct.GetStream(), writer =>
+            {
+                writer.Write(PeerInit);
+                SoulseekTestWire.WriteText(writer, localUser);
+                SoulseekTestWire.WriteText(writer, "P");
+                writer.Write(0U);
+            }, cancellationToken);
+            return direct;
+        }
+        catch
+        {
+            direct.Dispose();
+            throw;
+        }
     }
 
     private static async Task<uint> ReadUploadRequestAsync(
@@ -76,10 +101,37 @@ internal static class SoulseekFileTransferProbe
         return token;
     }
 
-    private static async Task AcceptFileConnectionAsync(
-        Stream wire, string expectedPeer, uint expectedToken, CancellationToken cancellationToken)
+    private static async Task<TcpClient> AcceptFileSocketAsync(
+        TcpListener listener, IPAddress expectedAddress, string expectedPeer, uint expectedToken,
+        CancellationToken cancellationToken)
     {
-        var init = await SoulseekTestWire.ReadAsync(wire, sizeof(byte), cancellationToken);
+        while (true)
+        {
+            var client = await listener.AcceptTcpClientAsync(cancellationToken);
+            var accepted = false;
+            try
+            {
+                if (client.Client.RemoteEndPoint is not IPEndPoint remote ||
+                    !SoulseekIndirectPeerProbe.SameAddress(remote.Address, expectedAddress))
+                    throw new InvalidDataException("The file connection came from an unexpected address.");
+                var wire = client.GetStream();
+                var init = await SoulseekTestWire.ReadAsync(wire, sizeof(byte), cancellationToken);
+                // This fixture only accepts direct F connections. A late P callback may be queued here.
+                if (SoulseekIndirectPeerProbe.IsCallback(init)) continue;
+                await AcceptFileConnectionAsync(wire, init, expectedPeer, expectedToken, cancellationToken);
+                accepted = true;
+                return client;
+            }
+            finally
+            {
+                if (!accepted) client.Dispose();
+            }
+        }
+    }
+
+    private static async Task AcceptFileConnectionAsync(
+        Stream wire, byte[] init, string expectedPeer, uint expectedToken, CancellationToken cancellationToken)
+    {
         using var reader = new BinaryReader(new MemoryStream(init, writable: false));
         if (reader.ReadByte() != PeerInit ||
             !string.Equals(SoulseekTestWire.ReadText(reader), expectedPeer, StringComparison.Ordinal) ||
