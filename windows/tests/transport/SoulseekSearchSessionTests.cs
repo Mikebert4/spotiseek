@@ -156,6 +156,25 @@ public sealed class SoulseekSearchSessionTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task EstablishedPeerCanReturnAnotherLiveResultAfterTheHandshakeDeadline(bool indirect)
+    {
+        await using var fixture = new SearchFixture();
+        var session = await fixture.ConnectAsync(TimeSpan.FromMilliseconds(250));
+        var first = session.SearchAsync("Early", TimeSpan.FromMilliseconds(600), fixture.Deadline);
+        var second = session.SearchAsync("Later", TimeSpan.FromSeconds(2.5), fixture.Deadline);
+        var queries = new[] { await fixture.ReadSearchAsync(), await fixture.ReadSearchAsync() };
+        using var peer = indirect ? await fixture.OpenIndirectPeerAsync() : await fixture.OpenPeerAsync();
+        await fixture.SendResultAsync(peer, queries.Single(query => query.Query == "Early").Token, "Early.mp3");
+        Assert.AreEqual("Early.mp3", (await first).Single().File);
+        await Task.Delay(350, fixture.Deadline);
+        await fixture.SendResultAsync(peer, queries.Single(query => query.Query == "Later").Token, "Later.mp3");
+        await fixture.FinishPeerAsync(peer);
+        Assert.AreEqual("Later.mp3", (await second).Single().File);
+    }
+
+    [TestMethod]
     public async Task TheExistingBrokerKeepsASecondWireSearchQueuedUntilThePacerAllowsIt()
     {
         await using var fixture = new SearchFixture();
@@ -196,9 +215,9 @@ public sealed class SoulseekSearchSessionTests
 
         public SearchFixture() => _listener.Start();
 
-        public async Task<SoulseekSearchSession> ConnectAsync()
+        public async Task<SoulseekSearchSession> ConnectAsync(TimeSpan? handshakeTimeout = null)
         {
-            var start = await StartLoginAsync(success: true);
+            var start = await StartLoginAsync(success: true, handshakeTimeout);
             using var port = await ReadServerMessageAsync();
             Assert.AreEqual(2U, port.ReadUInt32());
             var advertisedPort = port.ReadUInt32();
@@ -208,10 +227,10 @@ public sealed class SoulseekSearchSessionTests
             return _session = await start;
         }
 
-        public async Task<Task<SoulseekSearchSession>> StartLoginAsync(bool success)
+        public async Task<Task<SoulseekSearchSession>> StartLoginAsync(bool success, TimeSpan? handshakeTimeout = null)
         {
             var start = SoulseekSearchSession.ConnectLocalAsync((IPEndPoint)_listener.LocalEndpoint,
-                "fixture", "fixture-password", 177, 1, Deadline);
+                "fixture", "fixture-password", 177, 1, Deadline, peerHandshakeTimeout: handshakeTimeout);
             _server = await _listener.AcceptTcpClientAsync(Deadline);
             using (var login = await ReadServerMessageAsync())
             {
@@ -275,6 +294,25 @@ public sealed class SoulseekSearchSessionTests
                     SoulseekTestWire.WriteText(writer, "P");
                     writer.Write(0U);
                 }, Deadline);
+                return peer;
+            }
+            catch
+            {
+                peer.Dispose();
+                throw;
+            }
+        }
+
+        public async Task<PeerSocket> OpenIndirectPeerAsync()
+        {
+            using var uploader = new TcpListener(IPAddress.Loopback, 0);
+            uploader.Start();
+            await InviteAsync((IPEndPoint)uploader.LocalEndpoint, 0x12A4B6C8);
+            var peer = new PeerSocket(await uploader.AcceptSocketAsync(Deadline));
+            try
+            {
+                var handshake = await SoulseekTestWire.ReadAsync(peer.Wire, sizeof(byte), Deadline);
+                CollectionAssert.AreEqual(new byte[] { 0, 0xC8, 0xB6, 0xA4, 0x12 }, handshake);
                 return peer;
             }
             catch

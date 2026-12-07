@@ -119,7 +119,8 @@ internal sealed class SoulseekIncomingConnections : IAsyncDisposable
             return null;
         if (type == "P" && _receivePeerSearch is not null)
         {
-            await _receivePeerSearch(wire, peer, cancellationToken).ConfigureAwait(false);
+            // The peer reader owns its own lifetime once the handshake is complete.
+            await _receivePeerSearch(wire, peer, _stop.Token).ConfigureAwait(false);
             return null;
         }
         if (type != "F") return null;

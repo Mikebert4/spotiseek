@@ -17,10 +17,12 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
     private const int MaximumQueryBytes = 1024;
     private const long MaximumSafeFileSize = 9_007_199_254_740_991;
     private static readonly TimeSpan ServerIoTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MaximumSearchWindow = TimeSpan.FromMinutes(1);
 
     private readonly TcpClient _client;
     private readonly NetworkStream _wire;
     private readonly TimeProvider _clock;
+    private readonly TimeSpan _peerHandshakeTimeout;
     private readonly SoulseekIncomingConnections _incoming;
     private readonly SemaphoreSlim _writer = new(1, 1);
     private readonly CancellationTokenSource _stop = new();
@@ -31,23 +33,25 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
     private readonly Task[] _callbackReaders;
     private readonly Task _readingServer;
     private Task? _disposal;
+    private CancellationTokenSource? _peerWindow;
     private uint _lastToken;
     private bool _closed;
     private string _closeCode = "BACKEND_DISCONNECTED";
 
-    private SoulseekSearchSession(TcpClient client, TimeProvider clock)
+    private SoulseekSearchSession(TcpClient client, TimeProvider clock, TimeSpan peerHandshakeTimeout)
     {
         _client = client;
         _wire = client.GetStream();
         _clock = clock;
-        _incoming = new SoulseekIncomingConnections(receivePeerSearch: ReceivePeerSearchAsync);
+        _peerHandshakeTimeout = peerHandshakeTimeout;
+        _incoming = new SoulseekIncomingConnections(handshakeTimeout: peerHandshakeTimeout, receivePeerSearch: ReceivePeerSearchAsync);
         _callbackReaders = Enumerable.Range(0, 4).Select(_ => ReadCallbacksAsync()).ToArray();
         _readingServer = ReadServerAsync();
     }
 
     public static async Task<SoulseekSearchSession> ConnectLocalAsync(
         IPEndPoint server, string user, string password, uint majorVersion, uint minorVersion,
-        CancellationToken cancellationToken, TimeProvider? timeProvider = null)
+        CancellationToken cancellationToken, TimeProvider? timeProvider = null, TimeSpan? peerHandshakeTimeout = null)
     {
         if (!IPAddress.IsLoopback(server.Address))
             throw new ArgumentException("The native search session currently accepts loopback servers only.", nameof(server));
@@ -64,7 +68,7 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
             if (!await SoulseekServerProtocol.ReadLoginResultAsync(wire, startup.Token).ConfigureAwait(false))
                 throw new SpotifySeekSearchException("LOGIN_REJECTED", "The Soulseek server rejected the login.");
 
-            session = new SoulseekSearchSession(client, timeProvider ?? TimeProvider.System);
+            session = new SoulseekSearchSession(client, timeProvider ?? TimeProvider.System, peerHandshakeTimeout ?? ServerIoTimeout);
             await SoulseekServerProtocol.WriteListenPortAsync(wire, session._incoming.Endpoint.Port, startup.Token)
                 .ConfigureAwait(false);
             return session;
@@ -83,7 +87,7 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
         ArgumentException.ThrowIfNullOrWhiteSpace(query);
         if (Encoding.UTF8.GetByteCount(query) > MaximumQueryBytes)
             throw new ArgumentException("The search query is too long.", nameof(query));
-        if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromMinutes(1))
+        if (timeout <= TimeSpan.Zero || timeout > MaximumSearchWindow)
             throw new ArgumentOutOfRangeException(nameof(timeout));
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -95,6 +99,7 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
             if (_pending.Count >= MaximumSearches || _lastToken == uint.MaxValue)
                 throw new InvalidOperationException("The native search session has exhausted its search capacity.");
             token = ++_lastToken;
+            _peerWindow ??= new CancellationTokenSource();
             _pending.Add(token, request);
         }
 
@@ -127,11 +132,19 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
         }
         finally
         {
+            CancellationTokenSource? ended = null;
             lock (_gate)
             {
                 _pending.Remove(token);
-                if (_closed && _pending.Count == 0) _drained.TrySetResult();
+                if (_pending.Count == 0)
+                {
+                    ended = _peerWindow;
+                    _peerWindow = null;
+                    if (_closed) _drained.TrySetResult();
+                }
             }
+            ended?.Cancel();
+            ended?.Dispose();
         }
     }
 
@@ -206,24 +219,25 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
             {
                 if (!HasPendingSearches()) continue;
                 using var client = new TcpClient(invitation.Endpoint.AddressFamily);
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                deadline.CancelAfter(ServerIoTimeout);
                 try
                 {
-                    try { await client.ConnectAsync(invitation.Endpoint, deadline.Token).ConfigureAwait(false); }
-                    catch (SocketException)
+                    using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token))
                     {
-                        await WriteServerAsync(ct => SoulseekServerProtocol.WritePeerRefusalAsync(_wire, invitation, ct),
-                            _stop.Token).ConfigureAwait(false);
-                        continue;
+                        handshake.CancelAfter(_peerHandshakeTimeout);
+                        try { await client.ConnectAsync(invitation.Endpoint, handshake.Token).ConfigureAwait(false); }
+                        catch (SocketException)
+                        {
+                            await WriteServerAsync(ct => SoulseekServerProtocol.WritePeerRefusalAsync(_wire, invitation, ct),
+                                _stop.Token).ConfigureAwait(false);
+                            continue;
+                        }
+                        await SoulseekWireWriter.WriteFrameAsync(client.GetStream(), writer =>
+                        {
+                            writer.Write((byte)0); // PierceFirewall carries the server's connection token.
+                            writer.Write(invitation.CallbackToken);
+                        }, handshake.Token).ConfigureAwait(false);
                     }
-                    var wire = client.GetStream();
-                    await SoulseekWireWriter.WriteFrameAsync(wire, writer =>
-                    {
-                        writer.Write((byte)0); // PierceFirewall carries the server's connection token.
-                        writer.Write(invitation.CallbackToken);
-                    }, deadline.Token).ConfigureAwait(false);
-                    await ReceivePeerSearchAsync(wire, invitation.Peer, deadline.Token).ConfigureAwait(false);
+                    await ReceivePeerSearchAsync(client.GetStream(), invitation.Peer, _stop.Token).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is IOException or SocketException or InvalidDataException or
                     OperationCanceledException or SpotifySeekSearchException)
@@ -237,9 +251,12 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
 
     private async Task ReceivePeerSearchAsync(Stream wire, string peer, CancellationToken cancellationToken)
     {
+        using var lifetime = OpenPeerWindow(cancellationToken);
+        if (lifetime is null) return;
         while (HasPendingSearches())
         {
-            var reply = await SoulseekPeerSearchProtocol.ReadAsync(wire, peer, ExpectsSearchToken, cancellationToken)
+            lifetime.CancelAfter(MaximumSearchWindow);
+            var reply = await SoulseekPeerSearchProtocol.ReadAsync(wire, peer, ExpectsSearchToken, lifetime.Token)
                 .ConfigureAwait(false);
             if (reply is null) continue;
             lock (_gate)
@@ -255,6 +272,14 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
                 }
             }
         }
+    }
+
+    private CancellationTokenSource? OpenPeerWindow(CancellationToken cancellationToken)
+    {
+        lock (_gate)
+            return _closed || _peerWindow is null
+                ? null
+                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _peerWindow.Token);
     }
 
     private bool HasPendingSearches()
