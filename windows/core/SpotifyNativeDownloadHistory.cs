@@ -23,13 +23,19 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
     private readonly JsonObject _document;
     private readonly JsonObject _tracks;
 
-    private SpotifyNativeDownloadHistory(string filename, FileStream lease, JsonObject document, JsonObject tracks)
+    private SpotifyNativeDownloadHistory(string filename, FileStream lease, JsonObject document, JsonObject tracks,
+        SpotifyPartialFileJournal partials, SpotifyPartialRecovery recovery)
     {
         _filename = filename;
         _lease = lease;
         _document = document;
         _tracks = tracks;
+        Partials = partials;
+        Recovery = recovery;
     }
+
+    public SpotifyPartialFileJournal Partials { get; }
+    public SpotifyPartialRecovery Recovery { get; }
 
     public static SpotifyNativeDownloadHistory Open(SpotifySeekDataPaths paths) =>
         OpenOwned(paths, paths.AcquireWorkerLease());
@@ -57,7 +63,8 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
             if (Value<int>(document, "version") != 1 || document["tracks"] is not JsonObject tracks ||
                 tracks.Any(entry => entry.Value is not JsonArray))
                 throw Unreadable();
-            return new(paths.DownloadHistory, lease, document, tracks);
+            var partials = new SpotifyPartialFileJournal(paths.Root);
+            return new(paths.DownloadHistory, lease, document, tracks, partials, partials.Recover());
         }
         catch (Exception error) when (error is JsonException or ArgumentException)
         {
@@ -147,7 +154,7 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
                 await source.CopyToAsync(output, token).ConfigureAwait(false);
                 if (output.Length != sourceStamp.Size || FileStamp.Read(source) != sourceStamp)
                     throw new IOException("The known source changed while it was being copied.");
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken, journal: Partials).ConfigureAwait(false);
             using var file = File.Open(destination, FileMode.Open, FileAccess.Read, FileShare.Read);
             var copied = result == SpotifyDownloadFileStatus.Downloaded;
             var destinationStamp = FileStamp.Read(file);

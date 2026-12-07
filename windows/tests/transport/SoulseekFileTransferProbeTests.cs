@@ -617,11 +617,11 @@ public sealed class SoulseekFileTransferProbeTests
         var peers = new List<string?>();
         var broker = new ScriptedBroker();
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
-            (source, destination, budget, report, token) =>
+            (source, destination, budget, report, token, partials) =>
             {
                 peers.Add(source.User);
                 var fixture = source.User == PeerName ? first : second;
-                return fixture.RunBatchAttemptAsync(destination, budget, report, token);
+                return fixture.RunBatchAttemptAsync(destination, budget, report, token, partials);
             });
         var track = new SpotifyTrackMetadata("LUCØ", "Superstar", 210_000);
         var initial = new SoulseekTrackSource(PeerName, RemotePath, 8, 210, true, 100, "320", ".mp3");
@@ -726,14 +726,15 @@ public sealed class SoulseekFileTransferProbeTests
         }
 
         public Task<SpotifyDownloadFileStatus> RunBatchAttemptAsync(
-            string destination, SoulseekTransferBudget budget, Action<long> report, CancellationToken cancellationToken)
+            string destination, SoulseekTransferBudget budget, Action<long> report, CancellationToken cancellationToken,
+            SpotifyPartialFileJournal? journal)
         {
             _download = SoulseekFileTransferProbe.DownloadAsync((IPEndPoint)ControlListener.LocalEndpoint,
                 null, "fixture-client", _peerName, SmallSource, destination, received =>
                 {
                     _firstWrite.TrySetResult();
                     report(received);
-                }, cancellationToken, sharedListener: _sharedListener, budget: budget, budgetAlreadyActive: true);
+                }, cancellationToken, sharedListener: _sharedListener, budget: budget, budgetAlreadyActive: true, journal: journal);
             return _download;
         }
 

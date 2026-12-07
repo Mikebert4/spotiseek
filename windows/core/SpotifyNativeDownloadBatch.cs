@@ -30,7 +30,7 @@ internal sealed class SoulseekPeerTransferException(SoulseekPeerFailure reason, 
 // and returns only after it has released the attempt's sockets and any owned partial.
 internal delegate Task<SpotifyDownloadFileStatus> SoulseekDownloadAttempt(
     SoulseekTrackSource source, string destination, SoulseekTransferBudget budget,
-    Action<long> progress, CancellationToken cancellationToken);
+    Action<long> progress, CancellationToken cancellationToken, SpotifyPartialFileJournal? partials);
 
 internal sealed class SpotifyNativeDownloadBatch(
     SpotifyTrackSearchCoordinator search, SoulseekDownloadAttempt download,
@@ -233,7 +233,8 @@ internal sealed class SpotifyNativeDownloadBatch(
                 attempts++;
                 attemptStarted = true;
                 var receipt = await budget.RunAttemptAsync(token => download(source, destination, budget,
-                    _ => report(new(attempts, null, budget.Status)), token), cancellationToken).ConfigureAwait(false);
+                    _ => report(new(attempts, null, budget.Status)), token, item.Identity is null ? null : history?.Partials),
+                    cancellationToken).ConfigureAwait(false);
                 return new(receipt, attempts, found, null, destination);
             }
             catch (Exception error) when (attemptStarted && PeerFailure(error) is not null)

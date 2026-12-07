@@ -18,7 +18,7 @@ internal static class SoulseekFileTransferProbe
         string expectedPeer, SoulseekPeerFile source, string destination, Action<long>? progress,
         CancellationToken cancellationToken, SoulseekTestRendezvous? rendezvous = null,
         SoulseekIncomingConnections? sharedListener = null, SoulseekTransferBudget? budget = null,
-        bool budgetAlreadyActive = false)
+        bool budgetAlreadyActive = false, SpotifyPartialFileJournal? journal = null)
     {
         if ((sharedListener is null) == (fileListener is null) || !IPAddress.IsLoopback(peerEndpoint.Address) ||
             (sharedListener?.Endpoint ?? fileListener!.LocalEndpoint) is not IPEndPoint fileEndpoint ||
@@ -62,7 +62,7 @@ internal static class SoulseekFileTransferProbe
             using var bytes = fileClient.GetStream();
             await bytes.WriteAsync(new byte[sizeof(ulong)], attemptToken); // Start at offset zero.
             return await SoulseekFileReceiver.ReceiveAsync(bytes, (long)source.Size, destinationPath,
-                transferBudget, progress, attemptToken);
+                transferBudget, progress, attemptToken, journal);
         }
     }
 

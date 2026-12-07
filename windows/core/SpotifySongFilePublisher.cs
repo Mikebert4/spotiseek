@@ -27,32 +27,47 @@ internal static class SpotifySongFilePublisher
 
     public static async Task<SpotifyDownloadFileStatus> PublishAsync(
         string destination, Func<FileStream, CancellationToken, Task> write,
-        CancellationToken cancellationToken, Action? beforeCommit = null)
+        CancellationToken cancellationToken, Action? beforeCommit = null, SpotifyPartialFileJournal? journal = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (ExistingDestination(destination)) return SpotifyDownloadFileStatus.Exists;
-        var partial = Path.Combine(Path.GetDirectoryName(destination)!, $".spotifyseek-{Guid.NewGuid():N}.partial");
-        var ownsPartial = false;
+        var id = Guid.NewGuid();
+        var partial = Path.Combine(Path.GetDirectoryName(destination)!, SpotifyPartialFileJournal.PartialName(id));
+        var published = false;
+        var deleteOnClose = false;
+        SpotifyPartialFileJournal.Registration? registration = null;
         try
         {
-            await using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            await using var output = WindowsPartialFile.CreateNew(partial, BufferSize);
+            try
             {
-                ownsPartial = true;
+                if (journal is not null)
+                {
+                    var identity = WindowsPartialFile.ReadIdentity(output.SafeFileHandle)
+                        ?? throw new IOException("Windows could not identify the new partial for crash recovery.");
+                    registration = await journal.RegisterAsync(id, partial, identity, cancellationToken).ConfigureAwait(false);
+                }
                 await write(output, cancellationToken).ConfigureAwait(false);
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
+                beforeCommit?.Invoke();
+                cancellationToken.ThrowIfCancellationRequested();
+                try { WindowsPartialFile.Publish(output.SafeFileHandle, destination); }
+                catch (IOException) when (ExistingDestination(destination)) { return SpotifyDownloadFileStatus.Exists; }
+                published = true;
+                return SpotifyDownloadFileStatus.Downloaded;
             }
-            cancellationToken.ThrowIfCancellationRequested();
-            beforeCommit?.Invoke();
-            try { File.Move(partial, destination, overwrite: false); }
-            catch (IOException) when (ExistingDestination(destination)) { return SpotifyDownloadFileStatus.Exists; }
-            ownsPartial = false;
-            return SpotifyDownloadFileStatus.Downloaded;
+            finally
+            {
+                if (!published) deleteOnClose = WindowsPartialFile.MarkForDeletion(output.SafeFileHandle);
+            }
         }
         finally
         {
-            if (ownsPartial) File.Delete(partial);
+            using (registration)
+            {
+                if (published || deleteOnClose) registration?.Retire();
+            }
         }
     }
 }
