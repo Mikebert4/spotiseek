@@ -37,7 +37,7 @@ public sealed class SoulseekFileTransferProbeTests
         Assert.HasCount(1, Directory.GetFiles(fixture.Root, "*.partial"));
 
         await wire.WriteAsync(payload.AsMemory(70001), fixture.Deadline);
-        await fixture.Download;
+        Assert.AreEqual(SoulseekFileReceipt.Downloaded, await fixture.Download);
         CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
         Assert.AreEqual((long)payload.Length, fixture.Progress[^1]);
         Assert.IsTrue(fixture.Progress.Zip(fixture.Progress.Skip(1)).All(pair => pair.First < pair.Second));
@@ -166,7 +166,7 @@ public sealed class SoulseekFileTransferProbeTests
         await File.WriteAllBytesAsync(fixture.Destination, existing, fixture.Deadline);
         await wire.WriteAsync(new byte[] { 5, 6, 7, 8 }, fixture.Deadline);
 
-        await Assert.ThrowsAsync<IOException>(() => fixture.Download);
+        Assert.AreEqual(SoulseekFileReceipt.Exists, await fixture.Download);
         CollectionAssert.AreEqual(existing, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
         CollectionAssert.AreEqual(new[] { fixture.Destination }, Directory.GetFiles(fixture.Root));
     }
@@ -178,7 +178,7 @@ public sealed class SoulseekFileTransferProbeTests
         var existing = new byte[] { 71, 72 };
         await File.WriteAllBytesAsync(fixture.Destination, existing, fixture.Deadline);
         fixture.StartDownload(SmallSource);
-        await Assert.ThrowsAsync<IOException>(() => fixture.Download);
+        Assert.AreEqual(SoulseekFileReceipt.Exists, await fixture.Download);
         Assert.IsFalse(fixture.ControlListener.Pending());
         CollectionAssert.AreEqual(existing, await File.ReadAllBytesAsync(fixture.Destination, fixture.Deadline));
     }
@@ -192,6 +192,94 @@ public sealed class SoulseekFileTransferProbeTests
         await Assert.ThrowsAsync<OperationCanceledException>(() => fixture.Download);
         Assert.IsFalse(fixture.ControlListener.Pending());
         Assert.IsFalse(fixture.FileListener.Server.IsBound);
+        Assert.IsEmpty(Directory.GetFiles(fixture.Root));
+    }
+
+    [TestMethod]
+    public async Task EmptyDestinationIsPreservedAndNeverContactsThePeer()
+    {
+        await using var fixture = new TransferFixture();
+        await File.WriteAllBytesAsync(fixture.Destination, [], fixture.Deadline);
+        fixture.StartDownload(SmallSource);
+
+        await Assert.ThrowsExactlyAsync<IOException>(() => fixture.Download);
+        Assert.IsFalse(fixture.ControlListener.Pending());
+        Assert.AreEqual(0L, new FileInfo(fixture.Destination).Length);
+    }
+
+    [TestMethod]
+    [DataRow("offer")]
+    [DataRow("file handshake")]
+    [DataRow("first byte")]
+    [DataRow("stalled")]
+    public async Task BudgetExpiryCancelsSocketIoAndRemovesOnlyTheOwnedPartial(string phase)
+    {
+        await using var fixture = new TransferFixture();
+        var unrelatedFile = Path.Combine(fixture.Root, "keep.partial");
+        await File.WriteAllBytesAsync(unrelatedFile, [42], fixture.Deadline);
+        var budget = new SoulseekTransferBudget(new SoulseekTransferTiming(
+            phase == "stalled" ? TimeSpan.FromSeconds(6) : TimeSpan.FromMilliseconds(1_500),
+            TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(7), TimeSpan.FromSeconds(1)));
+        fixture.StartDownload(SmallSource, budget: budget);
+        await fixture.AcceptDirectAsync();
+        NetworkStream? file = null;
+        if (phase != "offer")
+        {
+            await fixture.OfferAsync(SmallSource);
+            file = await fixture.OpenFileAsync(token: phase == "file handshake" ? null : TransferToken);
+            if (phase != "file handshake")
+                await fixture.ExpectOffsetAsync(file);
+            if (phase == "stalled")
+            {
+                await file.WriteAsync(new byte[] { 1, 2, 3 }, fixture.Deadline);
+                await fixture.WaitForProgressAsync();
+                Assert.HasCount(2, Directory.GetFiles(fixture.Root, "*.partial"));
+            }
+        }
+
+        // The first byte must wake the monitor. The idle timeout is well before the original first-byte deadline.
+        var failure = await Assert.ThrowsExactlyAsync<SoulseekTransferTimeoutException>(
+            () => fixture.Download.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.AreEqual(phase == "stalled" ? SoulseekTransferTimeout.Stalled : SoulseekTransferTimeout.NoProgress,
+            failure.Reason);
+        Assert.IsFalse(fixture.Stop.IsCancellationRequested);
+        if (file is not null) await ExpectClosedAsync(file, fixture.Deadline);
+        await ExpectClosedAsync(fixture.ControlWire, fixture.Deadline);
+        CollectionAssert.AreEqual(new[] { unrelatedFile }, Directory.GetFiles(fixture.Root));
+        CollectionAssert.AreEqual(new byte[] { 42 }, await File.ReadAllBytesAsync(unrelatedFile, fixture.Deadline));
+    }
+
+    [TestMethod]
+    public async Task BytesArrivingAfterTheDeadlineCannotPublishEvenIfTheMonitorHasNotWoken()
+    {
+        await using var fixture = new TransferFixture();
+        var clock = new ManualTransferClock();
+        var budget = new SoulseekTransferBudget(timeProvider: clock);
+        fixture.StartDownload(SmallSource, budget: budget);
+        await fixture.AcceptDirectAsync();
+        await fixture.OfferAsync(SmallSource);
+        var wire = await fixture.OpenFileAsync();
+        await fixture.ExpectOffsetAsync(wire);
+
+        clock.Advance(90_000);
+        await wire.WriteAsync(new byte[(int)SmallSource.Size], fixture.Deadline);
+        var failure = await Assert.ThrowsExactlyAsync<SoulseekTransferTimeoutException>(() => fixture.Download);
+        Assert.AreEqual(SoulseekTransferTimeout.NoProgress, failure.Reason);
+        Assert.IsEmpty(fixture.Progress);
+        Assert.IsEmpty(Directory.GetFiles(fixture.Root));
+        await ExpectClosedAsync(wire, fixture.Deadline);
+    }
+
+    [TestMethod]
+    public async Task AChunkLargerThanTheAdvertisedFileIsRejectedBeforePublication()
+    {
+        await using var fixture = new TransferFixture();
+        using var wire = new MemoryStream(new byte[9]);
+        var budget = new SoulseekTransferBudget();
+        var transfer = budget.RunAttemptAsync(token => SoulseekFileReceiver.ReceiveAsync(wire, 8,
+            fixture.Destination, budget, null, token), fixture.Deadline);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => transfer);
         Assert.IsEmpty(Directory.GetFiles(fixture.Root));
     }
 
@@ -551,7 +639,7 @@ public sealed class SoulseekFileTransferProbeTests
         private readonly SoulseekIncomingConnections? _sharedListener;
         private NetworkStream? _peerControl;
         private TcpClient? _peerFile;
-        private Task? _download;
+        private Task<SoulseekFileReceipt>? _download;
 
         public string Root { get; } = Directory.CreateTempSubdirectory("spotifyseek-file-probe-").FullName;
         public string Destination => Path.Combine(Root, Title);
@@ -560,7 +648,7 @@ public sealed class SoulseekFileTransferProbeTests
         public NetworkStream ControlWire => _peerControl!;
         public CancellationTokenSource Stop { get; }
         public CancellationToken Deadline => _deadline.Token;
-        public Task Download => _download ?? throw new InvalidOperationException("The fixture transfer has not started.");
+        public Task<SoulseekFileReceipt> Download => _download ?? throw new InvalidOperationException("The fixture transfer has not started.");
         public List<long> Progress { get; } = new();
 
         public TransferFixture(string peerName = PeerName, SoulseekIncomingConnections? sharedListener = null)
@@ -573,7 +661,7 @@ public sealed class SoulseekFileTransferProbeTests
         private IPEndPoint FileEndpoint => _sharedListener?.Endpoint ?? (IPEndPoint)FileListener.LocalEndpoint;
 
         public void StartDownload(SoulseekPeerFile source, bool cancelAtFinalWrite = false, IPEndPoint? endpoint = null,
-            SoulseekTestRendezvous? rendezvous = null)
+            SoulseekTestRendezvous? rendezvous = null, SoulseekTransferBudget? budget = null)
         {
             _download = SoulseekFileTransferProbe.DownloadAsync(endpoint ?? (IPEndPoint)ControlListener.LocalEndpoint,
                 _sharedListener is null ? FileListener : null, "fixture-client", _peerName, source, Destination, received =>
@@ -581,7 +669,7 @@ public sealed class SoulseekFileTransferProbeTests
                     Progress.Add(received);
                     _firstWrite.TrySetResult();
                     if (cancelAtFinalWrite && received == (long)source.Size) Stop.Cancel();
-                }, Stop.Token, rendezvous, _sharedListener);
+                }, Stop.Token, rendezvous, _sharedListener, budget);
         }
 
         public async Task BeginAsync(SoulseekPeerFile source, bool cancelAtFinalWrite = false)

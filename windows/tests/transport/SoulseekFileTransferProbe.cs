@@ -13,11 +13,11 @@ internal static class SoulseekFileTransferProbe
     private const uint QueueUpload = 43;
     private const ulong MaximumFixtureBytes = 16 * 1024 * 1024;
 
-    public static async Task DownloadAsync(
+    public static async Task<SoulseekFileReceipt> DownloadAsync(
         IPEndPoint peerEndpoint, TcpListener? fileListener, string localUser,
         string expectedPeer, SoulseekPeerFile source, string destination, Action<long>? progress,
         CancellationToken cancellationToken, SoulseekTestRendezvous? rendezvous = null,
-        SoulseekIncomingConnections? sharedListener = null)
+        SoulseekIncomingConnections? sharedListener = null, SoulseekTransferBudget? budget = null)
     {
         if ((sharedListener is null) == (fileListener is null) || !IPAddress.IsLoopback(peerEndpoint.Address) ||
             (sharedListener?.Endpoint ?? fileListener!.LocalEndpoint) is not IPEndPoint fileEndpoint ||
@@ -26,33 +26,41 @@ internal static class SoulseekFileTransferProbe
         using var ownedFileListener = fileListener; // One dedicated listener per fixture transfer.
         if (source.Size is 0 or > MaximumFixtureBytes)
             throw new ArgumentOutOfRangeException(nameof(source), "The file exceeds the fixture size budget.");
+        cancellationToken.ThrowIfCancellationRequested();
         var destinationPath = GetFixtureDestination(destination);
-        if (File.Exists(destinationPath))
-            throw new IOException("The destination already exists.");
+        if (SoulseekFileReceiver.ExistingDestination(destinationPath))
+            return SoulseekFileReceipt.Exists;
 
-        using var controlClient = await ConnectControlAsync(
-            peerEndpoint, ownedFileListener, localUser, expectedPeer, rendezvous, sharedListener, cancellationToken);
-        using var control = controlClient.GetStream();
-        await SoulseekTestWire.WriteAsync(control, writer =>
+        var transferBudget = budget ?? new SoulseekTransferBudget();
+        return await transferBudget.RunAttemptAsync(TransferAsync, cancellationToken);
+
+        async Task<SoulseekFileReceipt> TransferAsync(CancellationToken attemptToken)
         {
-            writer.Write(QueueUpload);
-            SoulseekTestWire.WriteText(writer, source.RemotePath);
-        }, cancellationToken);
+            using var controlClient = await ConnectControlAsync(
+                peerEndpoint, ownedFileListener, localUser, expectedPeer, rendezvous, sharedListener, attemptToken);
+            using var control = controlClient.GetStream();
+            await SoulseekTestWire.WriteAsync(control, writer =>
+            {
+                writer.Write(QueueUpload);
+                SoulseekTestWire.WriteText(writer, source.RemotePath);
+            }, attemptToken);
 
-        var token = await ReadUploadRequestAsync(control, source, cancellationToken);
-        using var registration = sharedListener?.ExpectFile(peerEndpoint.Address, expectedPeer, token);
-        await SoulseekTestWire.WriteAsync(control, writer =>
-        {
-            writer.Write(TransferResponse);
-            writer.Write(token);
-            writer.Write((byte)1);
-        }, cancellationToken);
+            var token = await ReadUploadRequestAsync(control, source, attemptToken);
+            using var registration = sharedListener?.ExpectFile(peerEndpoint.Address, expectedPeer, token);
+            await SoulseekTestWire.WriteAsync(control, writer =>
+            {
+                writer.Write(TransferResponse);
+                writer.Write(token);
+                writer.Write((byte)1);
+            }, attemptToken);
 
-        using var fileClient = await OpenFileSocketAsync(
-            ownedFileListener, peerEndpoint.Address, expectedPeer, token, rendezvous, registration, cancellationToken);
-        using var bytes = fileClient.GetStream();
-        await bytes.WriteAsync(new byte[sizeof(ulong)], cancellationToken); // Start at offset zero.
-        await ReceiveFileAsync(bytes, (long)source.Size, destinationPath, progress, cancellationToken);
+            using var fileClient = await OpenFileSocketAsync(
+                ownedFileListener, peerEndpoint.Address, expectedPeer, token, rendezvous, registration, attemptToken);
+            using var bytes = fileClient.GetStream();
+            await bytes.WriteAsync(new byte[sizeof(ulong)], attemptToken); // Start at offset zero.
+            return await SoulseekFileReceiver.ReceiveAsync(bytes, (long)source.Size, destinationPath,
+                transferBudget, progress, attemptToken);
+        }
     }
 
     private static async Task<TcpClient> ConnectControlAsync(
@@ -187,42 +195,6 @@ internal static class SoulseekFileTransferProbe
         _ = reader.ReadUInt32(); // PeerInit's field is distinct from the file-transfer token.
         if (reader.BaseStream.Position != init.Length)
             throw new InvalidDataException("The file connection contains an invalid initialisation frame.");
-    }
-
-    private static async Task ReceiveFileAsync(
-        Stream wire, long length, string destination, Action<long>? progress, CancellationToken cancellationToken)
-    {
-        var partial = Path.Combine(Path.GetDirectoryName(destination)!, $".fixture-{Guid.NewGuid():N}.partial");
-        var ownsPartial = false;
-        try
-        {
-            await using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-            {
-                ownsPartial = true;
-                var buffer = new byte[64 * 1024];
-                long received = 0;
-                while (received < length)
-                {
-                    var next = (int)Math.Min(length - received, buffer.Length);
-                    var count = await wire.ReadAsync(buffer.AsMemory(0, next), cancellationToken);
-                    if (count == 0) throw new EndOfStreamException("The peer closed before sending the complete file.");
-                    await output.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
-                    received += count;
-                    progress?.Invoke(received);
-                }
-                await output.FlushAsync(cancellationToken);
-                output.Flush(flushToDisk: true);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            File.Move(partial, destination, overwrite: false);
-            ownsPartial = false;
-        }
-        finally
-        {
-            if (ownsPartial) File.Delete(partial);
-        }
     }
 
     private static string GetFixtureDestination(string destination)
