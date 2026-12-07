@@ -232,7 +232,15 @@ internal sealed class SpotifyNativeDownloadBatch(
                     selected = await historyStore.ReadRecordedSourceAsync(identity.Uri, request.PreferredFormat, recordedPath)
                         .ConfigureAwait(false);
                 var endorsed = selected is not null && SpotifyTrackMatcher.SameSourceVersion(selected, approved) ? selected : null;
-                await reviews.CompleteApprovalAsync(item.Review!.ReviewId, endorsed).ConfigureAwait(false);
+                try
+                {
+                    await reviews.CompleteApprovalAsync(item.Review!.ReviewId, endorsed, cancellationToken, commit)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The file has already completed. The review can be resolved later from its history.
+                }
             }
             return completed;
         }

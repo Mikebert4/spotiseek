@@ -274,6 +274,53 @@ public sealed class SpotifyNativeSkipJobsTests
     }
 
     [TestMethod]
+    public async Task SkipAfterApprovedPublicationKeepsTheFileAndDefersReviewFinalisation()
+    {
+        using var fixture = new Fixture();
+        using var history = SpotifyNativeDownloadHistory.Open(fixture.Paths);
+        var item = fixture.Song(uncertain: true);
+        var source = item.Item.Search.Context!.Results!.Single();
+        var broker = new ScriptedBroker((_, _) => Task.FromResult(new SpotifySeekSearchResponse([source],
+            TimeSpan.Zero, TimeSpan.Zero, false)));
+        var published = Signal();
+        var release = Signal();
+        var transfers = 0;
+        await using var jobs = Host(history, async (peer, path, budget, progress, token, journal, commit) =>
+        {
+            Interlocked.Increment(ref transfers);
+            var receipt = await Publish(peer, path, budget, progress, token, journal, commit);
+            published.TrySetResult();
+            await release.Task.WaitAsync(fixture.Deadline);
+            return receipt;
+        }, broker);
+        await fixture.FinishAsync(jobs, jobs.Start(Playlist, [item], 1));
+        var review = jobs.ReadReviews().Single();
+        var approval = jobs.ApproveReview(review.Id, review.Candidates.Single().Id);
+        try
+        {
+            await published.Task.WaitAsync(fixture.Deadline);
+            Assert.IsTrue(File.Exists(fixture.SongPath));
+            var skip = jobs.SetSkippedAsync(Track, true, fixture.Deadline);
+            await fixture.UntilAsync(jobs.ReadSkippedSongs, state => state.Tracks.Count == 1);
+            release.TrySetResult();
+            await skip.WaitAsync(fixture.Deadline);
+
+            Assert.AreEqual("complete", (await fixture.FinishAsync(jobs, approval)).Tracks.Single().State);
+            Assert.AreEqual(review.Id, jobs.ReadReviews().Single().Id);
+            Assert.IsEmpty(history.MatchReviews.ReadFeedback(Uri).Accepted!);
+            CollectionAssert.AreEqual(Payload, await File.ReadAllBytesAsync(fixture.SongPath, fixture.Deadline));
+
+            await jobs.SetSkippedAsync(Track, false, fixture.Deadline);
+            var recovered = await fixture.FinishAsync(jobs, jobs.ApproveReview(review.Id, review.Candidates.Single().Id));
+            Assert.AreEqual("exists", recovered.Tracks.Single().State);
+            Assert.AreEqual(1, transfers);
+            Assert.IsEmpty(jobs.ReadReviews());
+            Assert.AreEqual(SpotifyTrackMatcher.SourceKey(source), history.MatchReviews.ReadFeedback(Uri).Accepted!.Single().Key);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
     public async Task ClosingWaitsForACommittedSkipAndLetsNoNewMutationStart()
     {
         using var fixture = new Fixture();

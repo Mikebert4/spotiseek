@@ -103,14 +103,15 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
         return (true, true);
     }, token, commit);
 
-    public Task<bool> CompleteApprovalAsync(string reviewId, SoulseekTrackSource? endorsed) => UpdateAsync(document =>
+    public Task<bool> CompleteApprovalAsync(string reviewId, SoulseekTrackSource? endorsed,
+        CancellationToken token, Action<Action> commit) => UpdateAsync(document =>
     {
         var review = ReadReviews(document).FirstOrDefault(item => item.Id == reviewId);
         if (review is null) return (false, false);
         if (endorsed is not null) Remember(document, review.Track.Uri, endorsed, "accepted");
         Remove(Reviews(document), reviewId);
         return (true, true);
-    }, CancellationToken.None);
+    }, token, commit);
 
     private async Task<T> UpdateAsync<T>(Func<JsonObject, (T Result, bool Changed)> change, CancellationToken token, Action<Action>? commit = null)
     {
