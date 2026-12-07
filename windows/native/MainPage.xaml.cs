@@ -216,6 +216,14 @@ public sealed partial class MainPage : Page
         PlaylistLoadStatus.Text = tracks.Count + " tracks loaded from Spotify.";
     }
 
+    public void SetPreviewPending()
+    {
+        _hasDownloadPreview = false;
+        StartDownloadButton.IsEnabled = false;
+        DownloadDestinationText.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+        PlaylistLoadStatus.Text = "Checking local files…";
+    }
+
     public void SetWorkerPreview(SpotifyWorkerPreview preview)
     {
         _hasDownloadPreview = true;
@@ -495,7 +503,7 @@ public sealed partial class MainPage : Page
     {
         AppStatusInfoBar.Severity = InfoBarSeverity.Informational;
         AppStatusInfoBar.Title = "Starting SpotifySeek";
-        AppStatusInfoBar.Message = "Starting the supervised download engine.";
+        AppStatusInfoBar.Message = "Starting the download engine.";
         WorkerStateText.Text = "Download engine: starting";
         ConnectionSettingsStatus.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
         RetryWorkerButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
@@ -511,7 +519,7 @@ public sealed partial class MainPage : Page
         RetryWorkerButton.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
     }
 
-    public void SetWorkerState(WorkerState state, string? error)
+    public void SetWorkerState(WorkerState state, string? error, bool inProcess = false)
     {
         if (state != WorkerState.Ready) ClearNetworkStatus();
         switch (state)
@@ -522,9 +530,9 @@ public sealed partial class MainPage : Page
             case WorkerState.Ready:
                 AppStatusInfoBar.Severity = InfoBarSeverity.Success;
                 AppStatusInfoBar.Title = "Download engine ready";
-                AppStatusInfoBar.Message = "The engine is supervised by this window and stops when SpotifySeek closes.";
+                AppStatusInfoBar.Message = "The engine stops when SpotifySeek closes.";
                 AppStatusInfoBar.IsOpen = true;
-                WorkerStateText.Text = "Download engine: ready";
+                WorkerStateText.Text = inProcess ? "Download engine: native ready" : "Download engine: ready";
                 RetryWorkerButton.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
                 break;
             case WorkerState.Failed:

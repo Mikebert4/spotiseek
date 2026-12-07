@@ -97,7 +97,7 @@ public sealed record SpotifyWorkerJobSnapshot(
     IReadOnlyList<SpotifyWorkerTrackStatus> Tracks, string? Directory = null);
 
 /// <summary>Calls the worker over the transport supplied by the native application.</summary>
-public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
+public sealed class SpotifyWorkerApiClient(HttpClient httpClient) : ISpotifyDownloadClient
 {
     public static readonly Uri WorkerRoot = new("http://127.0.0.1:8888/");
     private readonly HttpClient _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
@@ -143,17 +143,21 @@ public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
         return new(ReadString(root, "parentFolder"), ReadInt(root, "parallelDownloads"), ReadLong(root, "revision"));
     }
 
-    public async Task<SpotifyWorkerSettings> UpdateSettingsAsync(SpotifyWorkerSettings settings, CancellationToken cancellationToken = default)
+    public Task<SpotifyWorkerSettings> UpdateSettingsAsync(SpotifyWorkerSettings settings, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        if (string.IsNullOrWhiteSpace(settings.ParentFolder) || !Path.IsPathFullyQualified(settings.ParentFolder))
-            throw new ArgumentException("Choose a download folder using its full path.", nameof(settings));
-        if (settings.ParallelDownloads is < 1 or > 20) throw new ArgumentOutOfRangeException(nameof(settings));
-        using var response = await _httpClient.PutAsJsonAsync(new Uri(WorkerRoot, "settings"), new
-        {
-            parentFolder = settings.ParentFolder,
-            parallelDownloads = settings.ParallelDownloads
-        }, JsonOptions, cancellationToken).ConfigureAwait(false);
+        ArgumentException.ThrowIfNullOrWhiteSpace(settings.ParentFolder);
+        return UpdateSettingsAsync(settings.ParentFolder, settings.ParallelDownloads, cancellationToken);
+    }
+
+    public async Task<SpotifyWorkerSettings> UpdateSettingsAsync(string? parentFolder = null, int? parallelDownloads = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (parentFolder is not null && (string.IsNullOrWhiteSpace(parentFolder) || !Path.IsPathFullyQualified(parentFolder)))
+            throw new ArgumentException("Choose a download folder using its full path.", nameof(parentFolder));
+        if (parallelDownloads is < 1 or > 20) throw new ArgumentOutOfRangeException(nameof(parallelDownloads));
+        using var response = await _httpClient.PutAsJsonAsync(new Uri(WorkerRoot, "settings"),
+            new { parentFolder, parallelDownloads }, JsonOptions, cancellationToken).ConfigureAwait(false);
         using var json = await ReadResponseAsync(response, cancellationToken).ConfigureAwait(false);
         var root = json.RootElement;
         return new(ReadString(root, "parentFolder"), ReadInt(root, "parallelDownloads"), ReadLong(root, "revision"));
@@ -190,7 +194,7 @@ public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
         string fileTypePreference,
         int parallelDownloads,
         string existingAction = "copy",
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, long? previewSettingsRevision = null)
     {
         ArgumentNullException.ThrowIfNull(playlist);
         ArgumentNullException.ThrowIfNull(tracks);

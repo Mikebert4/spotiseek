@@ -7,7 +7,7 @@ using SpotifySeek.Native.Core;
 namespace SpotifySeek.Native.Tests.Transport;
 
 [TestClass]
-public sealed class SoulseekSearchSessionTests
+public sealed partial class SoulseekSearchSessionTests
 {
     private const string Peer = "fixture-peer-é";
     private static readonly TimeSpan SearchWindow = TimeSpan.FromMilliseconds(1_200);
@@ -630,9 +630,45 @@ public sealed class SoulseekSearchSessionTests
         }
     }
 
+    [TestMethod]
+    public async Task DownloadCommandsRejectAStalePreviewBeforeAdmittingAnySong()
+    {
+        using var library = new LibraryFixture();
+        await using var fixture = new SearchFixture();
+        var paths = library.Paths;
+        await using var engine = await fixture.ConnectEngineAsync(paths, library.Music);
+        ISpotifyDownloadClient client = new SpotifyNativeDownloadClient(engine);
+        var playlist = new SpotifyPlaylist("fixture", "Fixture playlist", "", false, 1);
+        var tracks = new[] { new SpotifyPlaylistTrack("spotify:track:fixture", "Fixture Artist", "Fixture song", "", 210_000) };
+
+        var preview = await client.PreviewAsync(playlist, tracks, ".mp3", cancellationToken: fixture.Deadline);
+        var settings = await client.UpdateSettingsAsync(parallelDownloads: 2, cancellationToken: fixture.Deadline);
+        Assert.AreNotEqual(preview.SettingsRevision, settings.Revision);
+        Assert.AreEqual(library.Music, settings.ParentFolder);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            client.StartDownloadAsync(playlist, tracks, ".mp3", 2, cancellationToken: fixture.Deadline,
+                previewSettingsRevision: preview.SettingsRevision));
+        Assert.IsEmpty(engine.Jobs.ReadRecent(), "A stale preview must be rejected before a job is admitted.");
+
+        await client.SetSkippedAsync(tracks[0], true, fixture.Deadline);
+        var fresh = await client.PreviewAsync(playlist, tracks, ".mp3", cancellationToken: fixture.Deadline);
+        Assert.AreEqual("skipped", fresh.Rows.Single().State);
+        var job = await client.StartDownloadAsync(playlist, tracks, ".mp3", 2, cancellationToken: fixture.Deadline,
+            previewSettingsRevision: fresh.SettingsRevision);
+        while (job.State == "running")
+        {
+            await Task.Delay(10, fixture.Deadline);
+            job = (await client.GetJobAsync(job.Id, fixture.Deadline))!;
+        }
+        Assert.AreEqual("completed", job.State);
+        Assert.AreEqual("skipped", job.Tracks.Single().State);
+        await client.CancelAsync(job.Id, fixture.Deadline);
+        Assert.AreEqual("completed", (await client.GetJobAsync(job.Id, fixture.Deadline))!.State);
+    }
+
     private sealed class SearchFixture : IAsyncDisposable
     {
-        private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(10));
+        private readonly CancellationTokenSource _deadline;
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly TimeProvider? _clock;
         private TcpClient? _server;
@@ -643,9 +679,10 @@ public sealed class SoulseekSearchSessionTests
         public NetworkStream ServerWire => _server!.GetStream();
         public SpotifySeekSearchPacer Pacer { get; }
 
-        public SearchFixture(string? policyPath = null, TimeProvider? clock = null)
+        public SearchFixture(string? policyPath = null, TimeProvider? clock = null, TimeSpan? timeout = null)
         {
             _clock = clock;
+            _deadline = new(timeout ?? TimeSpan.FromSeconds(10));
             Pacer = new SpotifySeekSearchPacer(policyPath, unixMillisecondsNow: clock is null
                 ? null : () => clock.GetUtcNow().ToUnixTimeMilliseconds());
             _listener.Start();
@@ -668,6 +705,14 @@ public sealed class SoulseekSearchSessionTests
             await ReplyToLoginAsync(success: true, "fixture rejection");
             await ReadAdvertisedPortAsync();
             return await start;
+        }
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        public async Task ReceiveDesktopLoginAsync()
+        {
+            await ReplyToLoginAsync(success: true, "fixture rejection");
+            await ReadAdvertisedPortAsync();
         }
 
         private async Task ReadAdvertisedPortAsync()

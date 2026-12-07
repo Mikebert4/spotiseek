@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="SpotifySeek.Native.Tests" />
+    <InternalsVisibleTo Include="SpotifySeek.Native" />
   </ItemGroup>
 
 </Project>

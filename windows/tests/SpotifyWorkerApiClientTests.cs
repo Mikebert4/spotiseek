@@ -108,6 +108,23 @@ public sealed class SpotifyWorkerApiClientTests
     }
 
     [TestMethod]
+    public async Task AChangeToOneSettingOmitsTheOtherFromThePatch()
+    {
+        var payloads = new List<string>();
+        ISpotifyDownloadClient client = CreateClient((request, body) =>
+        {
+            Assert.AreEqual("/settings", request.RequestUri!.AbsolutePath);
+            payloads.Add(body);
+            return """{"parentFolder":"D:\\Music","parallelDownloads":8}""";
+        }, HttpMethod.Put);
+
+        await client.UpdateSettingsAsync(parallelDownloads: 8);
+        await client.UpdateSettingsAsync(parentFolder: @"D:\Music");
+
+        CollectionAssert.AreEqual(new[] { """{"parallelDownloads":8}""", """{"parentFolder":"D:\\Music"}""" }, payloads);
+    }
+
+    [TestMethod]
     public async Task ReadsExistingSkippedSongEntriesWithoutDroppingTheirDisplayMetadata()
     {
         var client = CreateClient((request, _) =>

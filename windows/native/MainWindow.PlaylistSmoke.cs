@@ -53,7 +53,8 @@ public sealed partial class MainWindow
         finally { _startupTask = null; }
     }
 
-    private sealed class PlaylistSmokeHandler(string dataRoot, bool recoveryFixture, bool holdApproval) : HttpMessageHandler
+    private sealed class PlaylistSmokeHandler(string dataRoot, bool recoveryFixture, bool holdApproval,
+        bool inProcessFixture = false) : HttpMessageHandler
     {
         private string? _challenge;
         private string? _redirect;
@@ -83,7 +84,7 @@ public sealed partial class MainWindow
 
             _challenge = request["code_challenge"];
             _redirect = redirect.AbsoluteUri;
-            var deny = !recoveryFixture && ++_approvalAttempts == 1;
+            var deny = !recoveryFixture && !inProcessFixture && ++_approvalAttempts == 1;
             using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false });
             if (!deny)
             {
@@ -138,6 +139,14 @@ public sealed partial class MainWindow
                         """),
                 "/v1/playlists/metadata-only/items" or "/v1/me/tracks" when token == "fixture-old-token" =>
                     Reply(HttpStatusCode.Forbidden, "{}"),
+                "/v1/me/tracks" when inProcessFixture && token == "fixture-new-token" => Reply(HttpStatusCode.OK, """
+                    {"total":2,"next":null,"items":[
+                        {"track":{"type":"track","uri":"spotify:track:readyfixture","name":"Ready fixture song","duration_ms":210000,
+                            "artists":[{"name":"Fixture Artist"}]}},
+                        {"track":{"type":"track","uri":"spotify:track:heldfixture","name":"Held fixture song","duration_ms":210000,
+                            "artists":[{"name":"Fixture Artist"}]}}
+                    ]}
+                    """),
                 "/v1/me/tracks" when token == "fixture-new-token" => Reply(HttpStatusCode.OK, """
                     {"total":1,"next":null,"items":[{"track":{"type":"track","uri":"spotify:track:likedfixture","name":"Newly available liked song","artists":[{"name":"Fixture artist"}]}}]}
                     """),

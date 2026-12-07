@@ -8,20 +8,24 @@ param(
     [int]$ShutdownTimeoutSeconds = 10,
     [switch]$Reviews,
     [switch]$Playlists,
-    [switch]$SpotifySignIn
+    [switch]$SpotifySignIn,
+    [switch]$InProcess
 )
 
 $ErrorActionPreference = 'Stop'
-if (@($Reviews, $Playlists, $SpotifySignIn | Where-Object { $_ }).Count -gt 1) { throw 'Choose one specialised UI fixture per run.' }
+if (@($Reviews, $Playlists, $SpotifySignIn, $InProcess | Where-Object { $_ }).Count -gt 1) { throw 'Choose one specialised UI fixture per run.' }
 $resolvedExecutable = (Resolve-Path -LiteralPath $ExecutablePath).Path
 $process = $null
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('SpotifySeek-native-smoke-' + [Guid]::NewGuid().ToString('N'))
 $testData = Join-Path $testRoot 'data'
+$engineFixture = $null
+$fixtureOutput = Join-Path $testRoot 'engine-fixture-out.txt'
+$fixtureError = Join-Path $testRoot 'engine-fixture-error.txt'
 New-Item -ItemType Directory -Path $testData -Force | Out-Null
 
 function Wait-SmokeElement {
     param([string]$Name, [string]$AutomationId, [string]$NamePrefix, [string]$NameContaining, [switch]$Gone)
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(8)
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($(if ($InProcess) { 20 } else { 8 }))
     do {
         if ($NamePrefix -or $NameContaining) {
             $elements = $window.FindAll(
@@ -45,7 +49,7 @@ function Wait-SmokeElement {
         }
         Start-Sleep -Milliseconds 100
     } while ([DateTimeOffset]::UtcNow -lt $deadline)
-    if ($Reviews -or $Playlists -or $SpotifySignIn) {
+    if ($Reviews -or $Playlists -or $SpotifySignIn -or $InProcess) {
         $visibleNames = foreach ($element in $window.FindAll(
             [System.Windows.Automation.TreeScope]::Descendants,
             [System.Windows.Automation.Condition]::TrueCondition)) {
@@ -112,6 +116,43 @@ function Close-SmokeApp {
     }
 }
 
+function Start-EngineFixture {
+    $fixtureExe = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\bin\x64\Debug\net11.0\SpotifySeek.Native.Tests.exe')).Path
+    Set-Content -LiteralPath (Join-Path $testData 'native-engine-fixture.txt') -Value 'synthetic only'
+    $script:engineFixture = Start-Process -FilePath $fixtureExe -WindowStyle Hidden -PassThru -ArgumentList @(
+        '--filter', 'FullyQualifiedName~DriveWinUiNativeEngineFixture', '--test-parameter', ('"WinUiEngineFixtureRoot={0}"' -f $testRoot)
+    ) -RedirectStandardOutput $fixtureOutput -RedirectStandardError $fixtureError
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
+    $portPath = Join-Path $testRoot 'engine-port.txt'
+    do {
+        if (Test-Path -LiteralPath $portPath) { return [int](Get-Content -LiteralPath $portPath) }
+        if ($engineFixture.HasExited) { throw 'The scripted Soulseek server exited before publishing its port.' }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTimeOffset]::UtcNow -lt $deadline)
+    throw 'The scripted Soulseek server did not publish its port.'
+}
+
+function Get-SongRow {
+    param([string]$Title)
+    $titleElement = Wait-SmokeElement -Name $Title
+    $rowCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::ListItem)
+    $walker = [System.Windows.Automation.TreeWalker]::new($rowCondition)
+    $row = $walker.Normalize($titleElement)
+    if ($null -eq $row) { throw "Could not identify the row for '$Title'." }
+    return $row
+}
+
+function Get-SongButton {
+    param([string]$Title, [string]$Button)
+    $nameCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $Button)
+    $control = (Get-SongRow $Title).FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCondition)
+    if ($null -eq $control) { throw "The row for '$Title' does not have a '$Button' control." }
+    return $control
+}
+
 try {
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
@@ -119,13 +160,16 @@ try {
     $mode = if ($Reviews) { '--smoke-test-reviews' }
     elseif ($Playlists) { '--smoke-test-playlists' }
     elseif ($SpotifySignIn) { '--smoke-test-spotify-sign-in' }
+    elseif ($InProcess) { '--smoke-test-in-process' }
     else { '--smoke-test-no-backend' }
     if ($Playlists -or $SpotifySignIn) {
         Set-Content -LiteralPath (Join-Path $testData 'spotify-approval-fixture.txt') -Value 'synthetic only'
     }
-    $process = Start-SmokeApp -Data $testData
+    $arguments = if ($InProcess) { @("--fixture-soulseek-port=$(Start-EngineFixture)") } else { @() }
+    $process = Start-SmokeApp -Data $testData -AdditionalArguments $arguments
     $window = Wait-SmokeWindow
-    $null = Wait-SmokeElement -Name 'Download engine: smoke-test-only'
+    $expectedStatus = if ($InProcess) { 'Download engine: native ready' } else { 'Download engine: smoke-test-only' }
+    $null = Wait-SmokeElement -Name $expectedStatus
     $condition = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
         'WorkerStateStatus')
@@ -133,8 +177,8 @@ try {
     if ($null -eq $status) {
         throw 'The native shell ready status is missing from the UI Automation tree.'
     }
-    if ($status.Current.Name -ne 'Download engine: smoke-test-only') {
-        throw "Unexpected no-backend smoke status '$($status.Current.Name)'."
+    if ($status.Current.Name -ne $expectedStatus) {
+        throw "Unexpected download engine status '$($status.Current.Name)'."
     }
 
     foreach ($automationId in @('ChooseDownloadFolder', 'ParallelDownloadsPicker', 'FileTypePicker', 'ExistingActionPicker')) {
@@ -145,19 +189,73 @@ try {
         if ($null -eq $control) {
             throw "The native settings control '$automationId' is missing from the UI Automation tree."
         }
-        if ($control.Current.IsEnabled) {
+        if (-not $InProcess -and $control.Current.IsEnabled) {
             throw "The no-backend smoke mode unexpectedly left '$automationId' enabled."
         }
     }
 
-    foreach ($automationId in @('NeedsCheckingHeader', 'NeedsCheckingList', 'ActivityList')) {
-        $controlCondition = [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
-            $automationId)
-        $control = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $controlCondition)
-        if ($null -eq $control) {
-            throw "The native review/activity control '$automationId' is missing from the UI Automation tree."
+    if (-not $InProcess) {
+        foreach ($automationId in @('NeedsCheckingHeader', 'NeedsCheckingList', 'ActivityList')) {
+            $controlCondition = [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+                $automationId)
+            $control = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $controlCondition)
+            if ($null -eq $control) {
+                throw "The native review/activity control '$automationId' is missing from the UI Automation tree."
+            }
         }
+    }
+
+    if ($InProcess) {
+        Invoke-SmokeButton (Wait-SmokeElement -AutomationId 'ConnectSpotifyButton')
+        $null = Wait-SmokeElement -Name 'Spotify connected. 3 playlists loaded.'
+        Select-FixturePlaylist 'Liked Songs'
+        $null = Wait-SmokeElement -Name 'Start download'
+        Invoke-SmokeButton (Get-SongButton -Title 'Held fixture song' -Button 'Skip')
+        $null = Wait-SmokeElement -Name 'Skipped songs (1)'
+        $null = Wait-SmokeElement -Name "2 tracks checked against SpotifySeek's local history."
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Start download')
+        $null = Wait-SmokeElement -Name 'Batch completed: 2 of 2 songs processed.'
+
+        $music = Join-Path $testData 'synthetic-music\Spotify Liked'
+        $completed = Join-Path $music 'Fixture Artist - Ready fixture song.mp3'
+        $held = Join-Path $music 'Fixture Artist - Held fixture song.mp3'
+        if (([IO.File]::ReadAllBytes($completed) -join ',') -ne '3,4,8,9,15,16,23,42' -or
+            (Test-Path -LiteralPath $held)) { throw 'The first batch did not download exactly the unskipped fixture file.' }
+
+        Invoke-SmokeButton (Get-SongButton -Title 'Held fixture song' -Button 'Unskip')
+        $null = Wait-SmokeElement -Name 'Skipped songs (1)' -Gone
+        Invoke-SmokeButton (Wait-SmokeElement -Name 'Start download')
+        $null = Wait-SmokeElement -Name 'Cancel download'
+        $progressCondition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::ProgressBar)
+        $progress = (Get-SongRow 'Held fixture song').FindFirst(
+            [System.Windows.Automation.TreeScope]::Descendants, $progressCondition)
+        $range = $progress.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(20)
+        do {
+            $percent = $range.Current.Value
+            if ($percent -eq 37) { break }
+            if ($engineFixture.HasExited -or $process.HasExited) { throw 'A fixture process exited during transfer.' }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTimeOffset]::UtcNow -lt $deadline)
+        $partials = @(Get-ChildItem -LiteralPath $music -Force -File -Filter '*.partial')
+        if ($percent -ne 37 -or $partials.Count -ne 1) { throw "The held row reported $percent percent and had $($partials.Count) partial files." }
+        if (Get-CimInstance Win32_Process -Filter "ParentProcessId = $($process.Id) AND Name = 'node.exe'") {
+            throw 'The in-process download unexpectedly launched Node.'
+        }
+        Close-SmokeApp
+        if (-not $engineFixture.WaitForExit(5000) -or $engineFixture.ExitCode -ne 0) {
+            throw 'The scripted server did not observe the app closing its transfer and session.'
+        }
+        if (Test-Path -LiteralPath $held) { throw 'Shutdown published an incomplete file.' }
+        if (@(Get-ChildItem -LiteralPath $music -Force -File -Filter '*.partial').Count) { throw 'Shutdown left a partial file.' }
+        if (([IO.File]::ReadAllBytes($completed) -join ',') -ne '3,4,8,9,15,16,23,42') { throw 'Shutdown changed the completed file.' }
+        $lease = [IO.File]::Open((Join-Path $testData 'native-worker.lock'), 'Open', 'ReadWrite', 'None')
+        $lease.Dispose()
+        Write-Output 'PASS: WinUI loaded Liked Songs, skipped and restored a track, downloaded through the in-process engine, and closed a live transfer and its data lease without Node.'
+        exit 0
     }
 
     if ($Reviews) {
@@ -297,6 +395,11 @@ try {
 }
 catch {
     [Console]::Error.WriteLine($_.Exception.Message)
+    if ($InProcess) {
+        foreach ($log in @($fixtureOutput, $fixtureError)) {
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 | Write-Host }
+        }
+    }
     exit 1
 }
 finally {
@@ -307,6 +410,13 @@ finally {
             [void]$process.WaitForExit(5000)
         }
         $process.Dispose()
+    }
+    if ($null -ne $engineFixture) {
+        if (-not $engineFixture.HasExited) {
+            $engineFixture.Kill()
+            [void]$engineFixture.WaitForExit(5000)
+        }
+        $engineFixture.Dispose()
     }
     $tempRootFull = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
     $testRootFull = [IO.Path]::GetFullPath($testRoot)

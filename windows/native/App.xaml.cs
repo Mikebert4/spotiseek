@@ -26,7 +26,7 @@ public sealed partial class App : Application
         DataPaths = SpotifySeekDataPaths.FromArguments(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), arguments);
         SmokeTestWithoutBackend = arguments.Any(argument =>
-            argument is "--smoke-test-no-backend" or "--smoke-test-reviews" or "--smoke-test-supervised-worker" or "--smoke-test-playlists" or "--smoke-test-spotify-sign-in" or "--smoke-test-connection-setup");
+            argument is "--smoke-test-no-backend" or "--smoke-test-reviews" or "--smoke-test-supervised-worker" or "--smoke-test-playlists" or "--smoke-test-spotify-sign-in" or "--smoke-test-connection-setup" or "--smoke-test-in-process");
         UseNativeMatchDecisions = !arguments.Contains("--legacy-match-decisions", StringComparer.Ordinal);
     }
 

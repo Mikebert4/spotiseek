@@ -51,7 +51,7 @@ public sealed partial class MainWindow
             var resolved = NodeBackendRuntimeResolver.Resolve(AppContext.BaseDirectory, allowPathFallback: true);
             var app = (App)Microsoft.UI.Xaml.Application.Current;
             var pipe = app.BeginWorkerPipeSession();
-            _spotifyWorkerApiClient = new SpotifyWorkerApiClient(app.WorkerHttpClient);
+            _downloadClient = new SpotifyWorkerApiClient(app.WorkerHttpClient);
             var dummyCredentials = new Dictionary<string, string?>
             {
                 ["SLSK_USER"] = "fixture user",
@@ -85,7 +85,7 @@ public sealed partial class MainWindow
             _selectedPlaylist = playlist;
             _selectedTracks = tracks;
             var parallel = longBatch ? app.UseNativeMatchDecisions ? 20 : 10 : 1;
-            _downloadTask = StartAndMonitorDownloadAsync(playlist, tracks, new(".mp3", "copy", parallel), cancellationToken);
+            _downloadTask = StartAndMonitorDownloadAsync(playlist, tracks, new(".mp3", "copy", parallel), previewSettingsRevision: null, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception exception)
