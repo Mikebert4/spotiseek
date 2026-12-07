@@ -294,7 +294,7 @@ public sealed class SpotifyNativeDownloadLibraryTests
             assert.equal(state.fixtureExtension.preserved, true);
             assert.equal(directory, getDownloadDirectory(playlistId, playlistName, folder).toWellFormed());
             const { size, mtimeMs } = fs.statSync(path.join(directory, 'Fixture Artist - Revision.mp3'));
-            assert.equal(version, `${size}:${mtimeMs}`);
+            assert.equal(version.split(':').slice(0, 2).join(':'), `${size}:${mtimeMs}`);
             """, fixture.Second, updated.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture), playlist.Id,
             playlist.Name, result.Directory!, result.Tracks.Single().FileRevision!);
     }
@@ -352,8 +352,8 @@ public sealed class SpotifyNativeDownloadLibraryTests
                 return Task.FromResult(new SpotifySeekSearchResponse([SourceFor(title)], TimeSpan.Zero, TimeSpan.Zero, false));
             });
             var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
-                (_, path, _, _, token, journal, commit) => SpotifySongFilePublisher.PublishAsync(path,
-                    (file, stop) => file.WriteAsync(NewBytes, stop).AsTask(), token, journal: journal, commit: commit),
+                (_, path, _, _, token, journal, commit, hashes) => SpotifySongFilePublisher.PublishAsync(path,
+                    (file, stop) => file.WriteAsync(NewBytes, stop).AsTask(), token, journal: journal, commit: commit, rejectedHashes: hashes),
                 history: history);
             return SpotifyNativeDownloadJobs.OpenLibraryAsync(batch, alternateDefault ?? WindowsMusic, LegacyMusic, Deadline);
         }

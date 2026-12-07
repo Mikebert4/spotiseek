@@ -27,7 +27,7 @@ public sealed class SpotifyNativeSkipJobsTests
         var opened = new ConcurrentQueue<string?>();
         var heldCount = 0;
         var cleanupCount = 0;
-        await using var jobs = Host(history, (source, path, budget, progress, token, journal, commit) =>
+        await using var jobs = Host(history, (source, path, budget, progress, token, journal, commit, hashes) =>
             SpotifySongFilePublisher.PublishAsync(path, async (stream, stop) =>
             {
                 opened.Enqueue(source.User);
@@ -45,7 +45,7 @@ public sealed class SpotifyNativeSkipJobsTests
                     }
                 }
                 else await stream.WriteAsync(Payload, stop);
-            }, token, journal: journal, commit: commit));
+            }, token, journal: journal, commit: commit, rejectedHashes: hashes));
         var first = jobs.Start(Playlist, [fixture.Song(), fixture.Song(), fixture.Song("Unrelated", "spotify:track:unrelated")], 1);
         var second = jobs.Start(OtherPlaylist, [fixture.Song(format: ".flac", folder: fixture.Second)], 1);
         try
@@ -86,7 +86,7 @@ public sealed class SpotifyNativeSkipJobsTests
         var release = Signal();
         using (var history = SpotifyNativeDownloadHistory.Open(fixture.Paths))
         {
-            await using var jobs = Host(history, async (_, _, _, _, token, _, _) =>
+            await using var jobs = Host(history, async (_, _, _, _, token, _, _, _) =>
             {
                 started.TrySetResult();
                 try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
@@ -132,7 +132,7 @@ public sealed class SpotifyNativeSkipJobsTests
         using var history = SpotifyNativeDownloadHistory.Open(fixture.Paths);
         var atBoundary = Signal();
         var release = Signal();
-        await using var jobs = Host(history, async (_, path, _, _, token, journal, commit) =>
+        await using var jobs = Host(history, async (_, path, _, _, token, journal, commit, hashes) =>
         {
             var receipt = await SpotifySongFilePublisher.PublishAsync(path,
                 (stream, stop) => stream.WriteAsync(Payload, stop).AsTask(), token,
@@ -140,7 +140,7 @@ public sealed class SpotifyNativeSkipJobsTests
                 {
                     atBoundary.TrySetResult();
                     release.Task.WaitAsync(fixture.Deadline).GetAwaiter().GetResult();
-                }, journal: journal, commit: commit);
+                }, journal: journal, commit: commit, rejectedHashes: hashes);
             if (alreadyPublished)
             {
                 atBoundary.TrySetResult();
@@ -175,12 +175,12 @@ public sealed class SpotifyNativeSkipJobsTests
         var started = Signal();
         var release = Signal();
         var cancelled = Signal();
-        await using var jobs = Host(history, async (source, path, budget, progress, token, journal, commit) =>
+        await using var jobs = Host(history, async (source, path, budget, progress, token, journal, commit, hashes) =>
         {
             using var observer = token.Register(() => cancelled.TrySetResult());
             started.TrySetResult();
             await release.Task.WaitAsync(token);
-            return await Publish(source, path, budget, progress, token, journal, commit);
+            return await Publish(source, path, budget, progress, token, journal, commit, hashes);
         });
         var existing = await jobs.SetSkippedAsync(new("spotify:track:old", "Fixture Artist", "Old", "", 0), true,
             fixture.Deadline);
@@ -248,10 +248,10 @@ public sealed class SpotifyNativeSkipJobsTests
             return new([source], TimeSpan.Zero, TimeSpan.Zero, false);
         });
         var calls = 0;
-        await using var jobs = Host(history, (peer, path, budget, progress, token, journal, commit) =>
+        await using var jobs = Host(history, (peer, path, budget, progress, token, journal, commit, hashes) =>
         {
             Interlocked.Increment(ref calls);
-            return Publish(peer, path, budget, progress, token, journal, commit);
+            return Publish(peer, path, budget, progress, token, journal, commit, hashes);
         }, broker);
         await fixture.FinishAsync(jobs, jobs.Start(Playlist, [item], 1));
         var review = jobs.ReadReviews().Single();
@@ -285,10 +285,10 @@ public sealed class SpotifyNativeSkipJobsTests
         var published = Signal();
         var release = Signal();
         var transfers = 0;
-        await using var jobs = Host(history, async (peer, path, budget, progress, token, journal, commit) =>
+        await using var jobs = Host(history, async (peer, path, budget, progress, token, journal, commit, hashes) =>
         {
             Interlocked.Increment(ref transfers);
-            var receipt = await Publish(peer, path, budget, progress, token, journal, commit);
+            var receipt = await Publish(peer, path, budget, progress, token, journal, commit, hashes);
             published.TrySetResult();
             await release.Task.WaitAsync(fixture.Deadline);
             return receipt;
@@ -328,7 +328,7 @@ public sealed class SpotifyNativeSkipJobsTests
         var started = Signal();
         var cleaning = Signal();
         var release = Signal();
-        await using var jobs = Host(history, async (_, _, _, _, token, _, _) =>
+        await using var jobs = Host(history, async (_, _, _, _, token, _, _, _) =>
         {
             started.TrySetResult();
             try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
@@ -367,7 +367,7 @@ public sealed class SpotifyNativeSkipJobsTests
         await File.WriteAllTextAsync(fixture.Paths.SkippedSongs, corrupt, fixture.Deadline);
         using var history = SpotifyNativeDownloadHistory.Open(fixture.Paths);
         var calls = 0;
-        await using var jobs = Host(history, (_, _, _, _, _, _, _) =>
+        await using var jobs = Host(history, (_, _, _, _, _, _, _, _) =>
         {
             Interlocked.Increment(ref calls);
             throw new InvalidOperationException("No transfer expected.");
@@ -433,8 +433,8 @@ public sealed class SpotifyNativeSkipJobsTests
 
     private static Task<SpotifyDownloadFileStatus> Publish(SoulseekTrackSource source, string path,
         SoulseekTransferBudget budget, Action<long> progress, CancellationToken token, SpotifyPartialFileJournal? journal,
-        Action<Action>? commit) => SpotifySongFilePublisher.PublishAsync(path,
-            (stream, stop) => stream.WriteAsync(Payload, stop).AsTask(), token, journal: journal, commit: commit);
+        Action<Action>? commit, IReadOnlyList<string>? hashes) => SpotifySongFilePublisher.PublishAsync(path,
+            (stream, stop) => stream.WriteAsync(Payload, stop).AsTask(), token, journal: journal, commit: commit, rejectedHashes: hashes);
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 

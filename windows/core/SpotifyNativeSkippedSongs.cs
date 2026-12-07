@@ -17,13 +17,15 @@ internal sealed class SpotifyNativeSkippedSongs(string filename)
     public SpotifyWorkerSkipSnapshot Read() => Volatile.Read(ref _current).Snapshot();
     public bool Contains(string uri) => Volatile.Read(ref _current).Contains(uri);
 
-    public ActiveSong? TryAdmit(string uri, CancellationToken batchToken)
+    public ActiveSong? TryAdmit(string uri, CancellationToken batchToken, bool requireIdle = false)
     {
         lock (_gate)
         {
             batchToken.ThrowIfCancellationRequested();
             if (_current.Contains(uri)) return null;
-            var song = new ActiveSong(this, uri, batchToken);
+            if (_active.Any(song => song.Uri == uri && (requireIdle || song.RequiresExclusiveAdmission)))
+                throw new SpotifyWrongVersionException("TRACK_BUSY", "Wait for this song to finish or cancel its current transfer first.");
+            var song = new ActiveSong(this, uri, batchToken, requireIdle);
             _active.Add(song);
             return song;
         }
@@ -134,7 +136,8 @@ internal sealed class SpotifyNativeSkippedSongs(string filename)
             new SpotifyWorkerSkippedTrack(track.Uri, track.Artist, track.Title, track.SkippedAt)).ToArray());
     }
 
-    internal sealed class ActiveSong(SpotifyNativeSkippedSongs owner, string uri, CancellationToken batchToken) : IAsyncDisposable
+    internal sealed class ActiveSong(SpotifyNativeSkippedSongs owner, string uri, CancellationToken batchToken,
+        bool requiresExclusiveAdmission) : IAsyncDisposable
     {
         private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(batchToken);
         private readonly TaskCompletionSource _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -142,6 +145,7 @@ internal sealed class SpotifyNativeSkippedSongs(string filename)
         private int _skipRequested;
 
         public string Uri { get; } = uri;
+        public bool RequiresExclusiveAdmission { get; } = requiresExclusiveAdmission;
         public CancellationToken Token => _stop.Token;
         public bool SkipRequested => Volatile.Read(ref _skipRequested) != 0;
 

@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace SpotifySeek.Native.Core;
 
 internal enum SpotifyDownloadFileStatus
@@ -29,7 +31,7 @@ internal static class SpotifySongFilePublisher
     public static async Task<SpotifyDownloadFileStatus> PublishAsync(
         string destination, Func<FileStream, CancellationToken, Task> write,
         CancellationToken cancellationToken, Action? beforeCommit = null, SpotifyPartialFileJournal? journal = null,
-        Action<Action>? commit = null)
+        Action<Action>? commit = null, IReadOnlyList<string>? rejectedHashes = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (ExistingDestination(destination)) return SpotifyDownloadFileStatus.Exists;
@@ -51,6 +53,9 @@ internal static class SpotifySongFilePublisher
                 }
                 await write(output, cancellationToken).ConfigureAwait(false);
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                if (await IsRejectedContentAsync(output, rejectedHashes, cancellationToken).ConfigureAwait(false))
+                    throw new SoulseekPeerTransferException(SoulseekPeerFailure.RejectedContent,
+                        "This audio was previously marked as the wrong version.");
                 output.Flush(flushToDisk: true);
                 beforeCommit?.Invoke();
                 try
@@ -80,5 +85,24 @@ internal static class SpotifySongFilePublisher
                 if (published || deleteOnClose) registration?.Retire();
             }
         }
+    }
+
+    public static async Task<bool> IsRejectedContentAsync(FileStream file, IReadOnlyList<string>? hashes,
+        CancellationToken cancellationToken)
+    {
+        if (hashes is not { Count: > 0 }) return false;
+        var hash = await ReadHashAsync(file, cancellationToken).ConfigureAwait(false);
+        return hashes.Contains(hash, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public static async Task<string> ReadHashAsync(FileStream file, CancellationToken cancellationToken)
+    {
+        var position = file.Position;
+        try
+        {
+            file.Position = 0;
+            return Convert.ToHexStringLower(await SHA256.HashDataAsync(file, cancellationToken).ConfigureAwait(false));
+        }
+        finally { file.Position = position; }
     }
 }

@@ -25,7 +25,8 @@ public sealed record TrackMatchFeedbackEntry(string? Key = null, string? Signatu
 
 public sealed record TrackMatchFeedback(
     IReadOnlyList<TrackMatchFeedbackEntry>? Accepted = null,
-    IReadOnlyList<TrackMatchFeedbackEntry>? Rejected = null);
+    IReadOnlyList<TrackMatchFeedbackEntry>? Rejected = null,
+    IReadOnlyList<string>? Hashes = null);
 
 public sealed record TrackMatchScore(
     SoulseekTrackSource Source,

@@ -17,7 +17,7 @@ public sealed class SpotifyNativeDownloadBatchTests
         var activeTimes = new List<TimeSpan>();
         var broker = new ScriptedBroker();
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
-            (source, _, budget, _, _, _, _) =>
+            (source, _, budget, _, _, _, _, _) =>
             {
                 peers.Add(source.User);
                 activeTimes.Add(budget.Status.ActiveTime);
@@ -50,7 +50,7 @@ public sealed class SpotifyNativeDownloadBatchTests
         using var fixture = new BatchFixture();
         var peers = new List<string?>();
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(new ScriptedBroker()),
-            (source, _, _, _, _, _, _) =>
+            (source, _, _, _, _, _, _, _) =>
             {
                 peers.Add(source.User);
                 throw new IOException("Fixture disk failure.");
@@ -73,7 +73,7 @@ public sealed class SpotifyNativeDownloadBatchTests
         var started = 0;
         var broker = new ScriptedBroker();
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
-            async (source, _, _, _, token, _, _) =>
+            async (source, _, _, _, token, _, _, _) =>
             {
                 peers.Enqueue(source.User);
                 if (Interlocked.Increment(ref started) == 2) bothStarted.TrySetResult();
@@ -113,7 +113,7 @@ public sealed class SpotifyNativeDownloadBatchTests
             return new([], TimeSpan.Zero, TimeSpan.Zero, false);
         });
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
-            async (_, destination, _, _, token, _, _) =>
+            async (_, destination, _, _, token, _, _, _) =>
             {
                 if (Path.GetFileName(destination) == "Teardrop.mp3")
                 {
@@ -160,7 +160,7 @@ public sealed class SpotifyNativeDownloadBatchTests
         var timing = new SoulseekTransferTiming(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(10),
             TimeSpan.FromSeconds(100), TimeSpan.FromSeconds(30));
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(new ScriptedBroker()),
-            async (source, _, budget, report, token, _, _) =>
+            async (source, _, budget, report, token, _, _, _) =>
             {
                 var (started, release) = source.User switch
                 {
@@ -216,7 +216,7 @@ public sealed class SpotifyNativeDownloadBatchTests
         });
         var peers = new List<string?>();
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker, timeProvider: clock),
-            (source, _, budget, report, _, _, _) =>
+            (source, _, budget, report, _, _, _, _) =>
             {
                 peers.Add(source.User);
                 clock.Advance(80_000);
@@ -256,7 +256,7 @@ public sealed class SpotifyNativeDownloadBatchTests
         });
         var peers = new ConcurrentQueue<string?>();
         var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker),
-            (source, _, _, _, _, _, _) =>
+            (source, _, _, _, _, _, _, _) =>
             {
                 peers.Enqueue(source.User);
                 throw new SoulseekPeerTransferException(SoulseekPeerFailure.Unavailable, "Fixture peer went offline.");

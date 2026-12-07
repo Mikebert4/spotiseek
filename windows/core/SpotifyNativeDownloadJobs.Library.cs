@@ -54,6 +54,29 @@ internal sealed partial class SpotifyNativeDownloadJobs
     public SpotifyWorkerJobSnapshot Start(SpotifyNativePlaylistPlan plan) =>
         Start(plan.Playlist, plan.Tracks, plan.Settings.ParallelDownloads, plan.Directory);
 
+    public SpotifyWorkerJobSnapshot FlagWrongVersion(SpotifyNativePlaylistPlan plan, string uri, string expectedFileRevision)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedFileRevision);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
+            var song = plan.Tracks.FirstOrDefault(track => track.Uri == uri)
+                ?? throw new ArgumentException("Choose a song from the current playlist.", nameof(uri));
+            if (batch.History.SkippedSongs.Contains(uri))
+                throw new InvalidOperationException("Unskip this song before trying another version.");
+            var correction = song with
+            {
+                Item = song.Item with
+                {
+                    Identity = song.Item.Identity! with { ExistingAction = "download" },
+                    Search = song.Item.Search with { ForceFresh = true },
+                    ExpectedFileRevision = expectedFileRevision
+                }
+            };
+            return StartLocked(plan.Playlist, [correction], 1, directory: plan.Directory);
+        }
+    }
+
     public Task<SpotifyWorkerPreview> PreviewAsync(SpotifyNativePlaylistPlan plan, CancellationToken cancellationToken = default)
     {
         lock (_gate)

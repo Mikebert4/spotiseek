@@ -225,6 +225,9 @@ internal sealed partial class SpotifyNativeDownloadJobs(SpotifyNativeDownloadBat
                 _ when result.Error?.Code == "NOT_FOUND" => ("not_found", null, result.Error.Message),
                 _ => ("failed", null, result.Error?.Message ?? "This song did not finish.")
             };
+            if (result.ArchivedPath is not null)
+                message = string.IsNullOrEmpty(message) ? "Previous version preserved in Rejected versions."
+                    : "Previous version preserved in Rejected versions. " + message;
             job.Rows[index] = job.Rows[index] with
             {
                 State = state, Percent = percent, Message = message, ReviewId = result.ReviewId, FileRevision = result.FileRevision

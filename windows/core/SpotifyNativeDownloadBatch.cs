@@ -5,11 +5,12 @@ namespace SpotifySeek.Native.Core;
 
 internal sealed record SpotifyNativeDownloadItem(
     SpotifyTrackSearchRequest Search, Func<SoulseekTrackSource, string>? ResolveDestination = null,
-    SpotifyNativeDownloadIdentity? Identity = null, SpotifyPlaylist? Playlist = null, SpotifyNativeReviewDecision? Review = null);
+    SpotifyNativeDownloadIdentity? Identity = null, SpotifyPlaylist? Playlist = null, SpotifyNativeReviewDecision? Review = null,
+    string? ExpectedFileRevision = null);
 
 internal sealed record SpotifyNativeDownloadResult(
     SpotifyDownloadFileStatus? Receipt, int Attempts, SpotifyTrackSearchOutcome? Search, SpotifyTrackSearchError? Error,
-    string? Path = null, string? ReviewId = null, string? FileRevision = null);
+    string? Path = null, string? ReviewId = null, string? FileRevision = null, string? ArchivedPath = null);
 
 internal sealed record SpotifyNativeDownloadProgress(
     int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer, double? ExpectedBytes = null, bool Skipping = false);
@@ -30,7 +31,8 @@ internal sealed class SoulseekPeerTransferException(SoulseekPeerFailure reason, 
 // and returns only after it has released the attempt's sockets and any owned partial.
 internal delegate Task<SpotifyDownloadFileStatus> SoulseekDownloadAttempt(
     SoulseekTrackSource source, string destination, SoulseekTransferBudget budget,
-    Action<long> progress, CancellationToken cancellationToken, SpotifyPartialFileJournal? partials, Action<Action>? commit);
+    Action<long> progress, CancellationToken cancellationToken, SpotifyPartialFileJournal? partials, Action<Action>? commit,
+    IReadOnlyList<string>? rejectedHashes);
 
 internal sealed class SpotifyNativeDownloadBatch(
     SpotifyTrackSearchCoordinator search, SoulseekDownloadAttempt download,
@@ -123,7 +125,11 @@ internal sealed class SpotifyNativeDownloadBatch(
 
         var store = History;
         SpotifyNativeSkippedSongs.ActiveSong? activity;
-        try { activity = store.SkippedSongs.TryAdmit(identity.Uri, cancellationToken); }
+        try { activity = store.SkippedSongs.TryAdmit(identity.Uri, cancellationToken, item.ExpectedFileRevision is not null); }
+        catch (SpotifyWrongVersionException error)
+        {
+            return new(null, 0, null, new(error.Code, error.Message));
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             return new(null, 0, null, new("SKIP_LIST_ERROR", "Could not read the saved skip choices."));
@@ -155,6 +161,21 @@ internal sealed class SpotifyNativeDownloadBatch(
         SpotifyNativeDownloadItem item, SpotifyNativeDownloadIdentity identity, SoulseekTransferBudget budget,
         Action<SpotifyNativeDownloadProgress> report, CancellationToken cancellationToken, Action<Action> commit)
     {
+        string? archivedPath = null;
+        if (item.ExpectedFileRevision is { } expected)
+        {
+            try
+            {
+                archivedPath = await historyStore.ArchiveWrongVersionAsync(identity, item.Search, expected, cancellationToken, commit)
+                    .ConfigureAwait(false);
+            }
+            catch (SpotifyWrongVersionException error) { return Failed(error.Code, error.Message); }
+            catch (Exception error) when (IsReviewFailure(error))
+            {
+                return Failed("ARCHIVE_ERROR", "Could not archive the original song. Its file has been kept in place.");
+            }
+        }
+
         SpotifyNativeMatchReviews? reviews = null;
         SoulseekTrackSource? approved = null;
         try
@@ -187,13 +208,15 @@ internal sealed class SpotifyNativeDownloadBatch(
         try
         {
             var reused = await historyStore.ReuseAsync(identity, request, cancellationToken, commit).ConfigureAwait(false);
-            if (reused is not null) completed = new(reused.Status, 0, null, null, reused.Path, FileRevision: reused.FileRevision);
+            if (reused is not null) completed = new(reused.Status, 0, null, null, reused.Path,
+                FileRevision: reused.FileRevision, ArchivedPath: archivedPath);
             else
             {
-                var pending = item.Review is null ? reviews?.Find(identity, request.PreferredFormat) : null;
+                var pending = item.Review is null && archivedPath is null ? reviews?.Find(identity, request.PreferredFormat) : null;
                 completed = pending is null
                     ? await RunItemAsync(item, budget, report, cancellationToken, commit).ConfigureAwait(false)
                     : Failed("MATCH_REVIEW", "A possible match needs checking.") with { ReviewId = pending.Id };
+                completed = completed with { ArchivedPath = archivedPath };
                 if (completed.Path is { } destination && completed.Receipt is { } status)
                 {
                     var match = status == SpotifyDownloadFileStatus.Downloaded ? completed.Search : null;
@@ -248,8 +271,8 @@ internal sealed class SpotifyNativeDownloadBatch(
             return completed with { Error = ReviewFailure().Error };
         }
 
-        static SpotifyNativeDownloadResult Failed(string code, string message) => new(null, 0, null, new(code, message));
-        static SpotifyNativeDownloadResult ReviewFailure() => Failed("REVIEW_ERROR", "Could not read or save the match review.");
+        SpotifyNativeDownloadResult Failed(string code, string message) => new(null, 0, null, new(code, message), ArchivedPath: archivedPath);
+        SpotifyNativeDownloadResult ReviewFailure() => Failed("REVIEW_ERROR", "Could not read or save the match review.");
         static bool IsReviewFailure(Exception error) => error is IOException or UnauthorizedAccessException or InvalidDataException;
     }
 
@@ -341,7 +364,7 @@ internal sealed class SpotifyNativeDownloadBatch(
                 {
                     ReportTransfer();
                     return download(source, destination, budget, _ => ReportTransfer(), token,
-                        item.Identity is null ? null : history?.Partials, commit);
+                        item.Identity is null ? null : history?.Partials, commit, original.Feedback?.Hashes);
                 }, cancellationToken).ConfigureAwait(false);
                 return new(receipt, attempts, found, null, destination);
 

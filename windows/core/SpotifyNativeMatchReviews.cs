@@ -67,7 +67,13 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
         var saved = Tracks(Volatile.Read(ref _document))[uri];
         if (saved is not null and not JsonObject) throw Unreadable();
         var track = saved as JsonObject;
-        return new(ReadEntries(track, "accepted"), ReadEntries(track, "rejected"));
+        try
+        {
+            var hashes = track?["hashes"]?.Deserialize<string[]>(JsonOptions);
+            if (hashes?.Any(hash => hash is null) == true) throw Unreadable();
+            return new(ReadEntries(track, "accepted"), ReadEntries(track, "rejected"), hashes);
+        }
+        catch (JsonException error) { throw Unreadable(error); }
     }
 
     public Task<string> SaveReviewAsync(SpotifyNativeDownloadIdentity identity, SpotifyTrackSearchRequest request,
@@ -101,6 +107,33 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
             Remember(document, review.Track.Uri, candidate.Source.ToSearchSource(), "rejected");
         Remove(Reviews(document), id);
         return (true, true);
+    }, token, commit);
+
+    public Task<bool> RejectVersionAsync(SpotifyNativeDownloadIdentity identity, string preference,
+        SoulseekTrackSource? source, string hash, CancellationToken token, Action<Action> commit) => UpdateAsync(document =>
+    {
+        var track = FeedbackForWrite(document, identity.Uri);
+        if (source is not null) Remember(document, identity.Uri, source, "rejected");
+        var hashes = track["hashes"] as JsonArray;
+        if (hashes is null)
+        {
+            if (track["hashes"] is not null) throw Unreadable();
+            track["hashes"] = hashes = new JsonArray();
+        }
+        var changed = source is not null;
+        if (!hashes.Any(node => node is JsonValue value && value.TryGetValue<string>(out var previous) &&
+            string.Equals(previous, hash, StringComparison.OrdinalIgnoreCase)))
+        {
+            hashes.Add(hash);
+            changed = true;
+        }
+        var pending = ReadReviews(document).FirstOrDefault(review => Matches(review, identity, preference));
+        if (pending is not null)
+        {
+            Remove(Reviews(document), pending.Id);
+            changed = true;
+        }
+        return (changed, changed);
     }, token, commit);
 
     public Task<bool> CompleteApprovalAsync(string reviewId, SoulseekTrackSource? endorsed,
@@ -179,9 +212,7 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
 
     private static void Remember(JsonObject document, string uri, SoulseekTrackSource source, string field)
     {
-        var tracks = Tracks(document);
-        if (tracks[uri] is null) tracks[uri] = new JsonObject { ["accepted"] = new JsonArray(), ["rejected"] = new JsonArray(), ["hashes"] = new JsonArray() };
-        if (tracks[uri] is not JsonObject track) throw Unreadable();
+        var track = FeedbackForWrite(document, uri);
         if (track[field] is null) track[field] = new JsonArray();
         if (track[field] is not JsonArray list) throw Unreadable();
         var key = SpotifyTrackMatcher.SourceKey(source);
@@ -192,6 +223,14 @@ internal sealed class SpotifyNativeMatchReviews(string filename)
                 list.RemoveAt(index);
         }
         list.Add(new JsonObject { ["key"] = key, ["signature"] = SpotifyTrackMatcher.Signature(source), ["timestamp"] = Now() });
+    }
+
+    private static JsonObject FeedbackForWrite(JsonObject document, string uri)
+    {
+        var tracks = Tracks(document);
+        if (tracks[uri] is null) tracks[uri] = new JsonObject { ["accepted"] = new JsonArray(), ["rejected"] = new JsonArray(), ["hashes"] = new JsonArray() };
+        if (tracks[uri] is not JsonObject track) throw Unreadable();
+        return track;
     }
 
     private static bool Matches(SpotifyNativeSavedReview review, SpotifyNativeDownloadIdentity identity, string preference) =>

@@ -25,6 +25,8 @@ internal static class WindowsPartialFile
     private const uint CreateExclusive = 1;
     private const uint OpenExisting = 3;
     private const uint OpenReparsePoint = 0x00200000;
+    private const uint BackupSemantics = 0x02000000;
+    private const uint ShareReadAndWrite = 0x00000003;
     private const uint OverlappedSequential = 0x48000000;
     private const int FileNotFound = 2;
 
@@ -58,6 +60,60 @@ internal static class WindowsPartialFile
         Encoding.Unicode.GetBytes(destination.AsSpan(), information.AsSpan(nameOffset));
         if (!RenameByHandle(file, FileRenameInfo, information, (uint)information.Length))
             throw FileError("Could not publish the completed song.", Marshal.GetLastPInvokeError());
+    }
+
+    public static FileStream OpenSongForMove(string path, int bufferSize)
+    {
+        var handle = CreateFile(path, Read | Delete, 0, IntPtr.Zero, OpenExisting,
+            OpenReparsePoint | OverlappedSequential, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw FileError("Could not open the original song exclusively. Refresh the song list and try again.", error);
+        }
+        try { return new FileStream(handle, FileAccess.Read, bufferSize, isAsync: true); }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    public static SafeFileHandle OpenArchiveDirectory(string path)
+    {
+        // Omit delete sharing so the checked directory cannot be replaced while it is in use.
+        var handle = CreateFile(path, Read, ShareReadAndWrite, IntPtr.Zero, OpenExisting,
+            OpenReparsePoint | BackupSemantics, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw FileError("Could not open the archive folder.", error);
+        }
+        try
+        {
+            if ((File.GetAttributes(handle) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new IOException("The archive folder must be a local directory without a reparse point.");
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    public static string ResolveOpenPath(SafeFileHandle handle)
+    {
+        var path = new StringBuilder(512);
+        while (true)
+        {
+            var length = GetFinalPathNameByHandle(handle, path, (uint)path.Capacity, 0);
+            if (length == 0) throw FileError("Could not resolve the archive folder.", Marshal.GetLastPInvokeError());
+            if (length < path.Capacity) return path.ToString();
+            path.EnsureCapacity(checked((int)length + 1));
+        }
     }
 
     public static WindowsPartialIdentity? ReadIdentity(SafeFileHandle file)
@@ -119,6 +175,9 @@ internal static class WindowsPartialFile
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
         uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, uint length, uint flags);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

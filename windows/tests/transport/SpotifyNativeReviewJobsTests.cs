@@ -26,7 +26,7 @@ public sealed class SpotifyNativeReviewJobsTests
         {
             var broker = Broker(request => request.Query.Contains("Holding", StringComparison.OrdinalIgnoreCase)
                 ? [Better with { File = @"Music\Fixture Artist - Holding.mp3" }] : [Uncertain]);
-            await using var jobs = Host(history, broker, async (_, _, _, _, token, _, _) =>
+            await using var jobs = Host(history, broker, async (_, _, _, _, token, _, _, _) =>
             {
                 held.TrySetResult();
                 await Task.Delay(Timeout.InfiniteTimeSpan, token);
@@ -326,11 +326,11 @@ public sealed class SpotifyNativeReviewJobsTests
     private static SpotifySeekSearchResponse Result(IReadOnlyList<SoulseekTrackSource> sources) =>
         new(sources, TimeSpan.Zero, TimeSpan.Zero, false);
 
-    private static SoulseekDownloadAttempt RecordDownload(ConcurrentQueue<string?> downloads) => (source, path, _, _, token, partials, commit) =>
+    private static SoulseekDownloadAttempt RecordDownload(ConcurrentQueue<string?> downloads) => (source, path, _, _, token, partials, commit, hashes) =>
     {
         downloads.Enqueue(source.User);
         return SpotifySongFilePublisher.PublishAsync(path, (stream, stop) =>
-            stream.WriteAsync(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, stop).AsTask(), token, journal: partials, commit: commit);
+            stream.WriteAsync(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, stop).AsTask(), token, journal: partials, commit: commit, rejectedHashes: hashes);
     };
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);

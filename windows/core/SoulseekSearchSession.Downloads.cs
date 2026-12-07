@@ -18,7 +18,8 @@ internal sealed partial class SoulseekSearchSession
 
     public async Task<SpotifyDownloadFileStatus> DownloadAsync(
         SoulseekTrackSource source, string destination, SoulseekTransferBudget budget, Action<long> progress,
-        CancellationToken cancellationToken, SpotifyPartialFileJournal? partials, Action<Action>? commit = null)
+        CancellationToken cancellationToken, SpotifyPartialFileJournal? partials, Action<Action>? commit = null,
+        IReadOnlyList<string>? rejectedHashes = null)
     {
         if (string.IsNullOrWhiteSpace(source.User) || string.IsNullOrWhiteSpace(source.File) ||
             !double.IsFinite(source.Size) || source.Size <= 0 || source.Size > MaximumSafeFileSize ||
@@ -60,7 +61,7 @@ internal sealed partial class SoulseekSearchSession
                 var bytes = file.GetStream();
                 await bytes.WriteAsync(new byte[sizeof(ulong)], token).ConfigureAwait(false);
                 return await SoulseekFileReceiver.ReceiveAsync(bytes, (long)source.Size, destination, budget,
-                    progress, token, partials, commit).ConfigureAwait(false);
+                    progress, token, partials, commit, rejectedHashes).ConfigureAwait(false);
             }
             finally
             {
