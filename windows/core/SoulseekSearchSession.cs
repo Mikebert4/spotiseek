@@ -9,7 +9,7 @@ namespace SpotifySeek.Native.Core;
 
 // A native transport candidate behind the existing paced search broker. Loopback is mandatory
 // until server, reachability and traffic policy checks can be made against the live network.
-internal sealed class SoulseekSearchSession : ISoulseekSearchClient
+internal sealed partial class SoulseekSearchSession : ISoulseekSearchClient
 {
     private const uint Relogged = 41;
     private const int MaximumSearches = 32;
@@ -21,6 +21,7 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
 
     private readonly TcpClient _client;
     private readonly NetworkStream _wire;
+    private readonly string _localUser;
     private readonly TimeProvider _clock;
     private readonly TimeSpan _peerHandshakeTimeout;
     private readonly SoulseekIncomingConnections _incoming;
@@ -38,10 +39,11 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
     private bool _closed;
     private string _closeCode = "BACKEND_DISCONNECTED";
 
-    private SoulseekSearchSession(TcpClient client, TimeProvider clock, TimeSpan peerHandshakeTimeout)
+    private SoulseekSearchSession(TcpClient client, string localUser, TimeProvider clock, TimeSpan peerHandshakeTimeout)
     {
         _client = client;
         _wire = client.GetStream();
+        _localUser = localUser;
         _clock = clock;
         _peerHandshakeTimeout = peerHandshakeTimeout;
         _incoming = new SoulseekIncomingConnections(handshakeTimeout: peerHandshakeTimeout, receivePeerSearch: ReceivePeerSearchAsync);
@@ -68,7 +70,7 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
             if (!await SoulseekServerProtocol.ReadLoginResultAsync(wire, startup.Token).ConfigureAwait(false))
                 throw new SpotifySeekSearchException("LOGIN_REJECTED", "The Soulseek server rejected the login.");
 
-            session = new SoulseekSearchSession(client, timeProvider ?? TimeProvider.System, peerHandshakeTimeout ?? ServerIoTimeout);
+            session = new SoulseekSearchSession(client, user, timeProvider ?? TimeProvider.System, peerHandshakeTimeout ?? ServerIoTimeout);
             await SoulseekServerProtocol.WriteListenPortAsync(wire, session._incoming.Endpoint.Port, startup.Token)
                 .ConfigureAwait(false);
             return session;
@@ -96,9 +98,9 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
         lock (_gate)
         {
             if (_closed) throw ClosedError();
-            if (_pending.Count >= MaximumSearches || _lastToken == uint.MaxValue)
+            if (_pending.Count >= MaximumSearches)
                 throw new InvalidOperationException("The native search session has exhausted its search capacity.");
-            token = ++_lastToken;
+            token = NextTokenLocked();
             _peerWindow ??= new CancellationTokenSource();
             _pending.Add(token, request);
         }
@@ -140,7 +142,7 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
                 {
                     ended = _peerWindow;
                     _peerWindow = null;
-                    if (_closed) _drained.TrySetResult();
+                    SignalDrainedLocked();
                 }
             }
             ended?.Cancel();
@@ -182,7 +184,9 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
                     Close("RELOGGED");
                     return;
                 }
-                if (code == SoulseekServerProtocol.ConnectToPeer && HasPendingSearches()) ReceiveInvitation(frame);
+                if (code == SoulseekServerProtocol.ConnectToPeer) ReceiveInvitation(frame);
+                else if (code is SoulseekServerProtocol.GetPeerAddress or SoulseekServerProtocol.CantConnectToPeer)
+                    ReceiveTransferSignal(code, frame);
             }
         }
         catch (Exception error) when (error is IOException or SocketException or InvalidDataException or
@@ -201,9 +205,13 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
     {
         try
         {
-            if (SoulseekServerProtocol.ReadPeerInvitation(frame) is { Type: "P" } invitation &&
-                IPAddress.IsLoopback(invitation.Endpoint.Address))
+            if (SoulseekServerProtocol.ReadPeerInvitation(frame) is not { } invitation ||
+                !IPAddress.IsLoopback(invitation.Endpoint.Address))
+                return;
+            if (invitation.Type == "P" && HasPendingSearches())
                 _callbacks.Writer.TryWrite(invitation);
+            else if (invitation.Type == "F")
+                ReceiveFileInvitation(invitation);
         }
         catch (Exception error) when (error is InvalidDataException or EndOfStreamException)
         {
@@ -231,11 +239,8 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
                                 _stop.Token).ConfigureAwait(false);
                             continue;
                         }
-                        await SoulseekWireWriter.WriteFrameAsync(client.GetStream(), writer =>
-                        {
-                            writer.Write((byte)0); // PierceFirewall carries the server's connection token.
-                            writer.Write(invitation.CallbackToken);
-                        }, handshake.Token).ConfigureAwait(false);
+                        await SoulseekFileTransferProtocol.WriteCallbackAsync(client.GetStream(), invitation.CallbackToken,
+                            handshake.Token).ConfigureAwait(false);
                     }
                     await ReceivePeerSearchAsync(client.GetStream(), invitation.Peer, _stop.Token).ConfigureAwait(false);
                 }
@@ -299,7 +304,7 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
             if (_closed) return;
             _closed = true;
             _closeCode = code;
-            if (_pending.Count == 0) _drained.TrySetResult();
+            SignalDrainedLocked();
         }
         _callbacks.Writer.TryComplete();
         _stop.Cancel();
@@ -308,6 +313,15 @@ internal sealed class SoulseekSearchSession : ISoulseekSearchClient
 
     private SpotifySeekSearchException ClosedError() => new(_closeCode,
         _closeCode == "RELOGGED" ? "The server closed this session after another login." : "The Soulseek search session is closed.");
+
+    private uint NextTokenLocked() => _lastToken < uint.MaxValue
+        ? ++_lastToken
+        : throw new InvalidOperationException("The session has exhausted its connection and search tokens.");
+
+    private void SignalDrainedLocked()
+    {
+        if (_closed && _pending.Count == 0 && _activeTransfers == 0) _drained.TrySetResult();
+    }
 
     public ValueTask DisposeAsync()
     {

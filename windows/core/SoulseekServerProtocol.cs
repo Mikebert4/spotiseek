@@ -12,6 +12,7 @@ internal static class SoulseekServerProtocol
     private const uint LoginCode = 1;
     private const uint WaitPortCode = 2;
     private const uint FileSearchCode = 26;
+    public const uint GetPeerAddress = 3;
     public const int MaximumServerFrame = 1024 * 1024;
     public const uint ConnectToPeer = 18;
     public const uint CantConnectToPeer = 1001;
@@ -51,6 +52,33 @@ internal static class SoulseekServerProtocol
             writer.Write(invitation.CallbackToken);
             SoulseekWireWriter.WriteText(writer, invitation.Peer);
         }, cancellationToken);
+
+    public static Task WritePeerAddressQueryAsync(Stream wire, string peer, CancellationToken cancellationToken) =>
+        SoulseekWireWriter.WriteFrameAsync(wire, writer =>
+        {
+            writer.Write(GetPeerAddress);
+            SoulseekWireWriter.WriteText(writer, peer);
+        }, cancellationToken);
+
+    public static Task WritePeerCallbackRequestAsync(Stream wire, string peer, uint token, CancellationToken cancellationToken) =>
+        SoulseekWireWriter.WriteFrameAsync(wire, writer =>
+        {
+            writer.Write(ConnectToPeer);
+            writer.Write(token);
+            SoulseekWireWriter.WriteText(writer, peer);
+            SoulseekWireWriter.WriteText(writer, "P");
+        }, cancellationToken);
+
+    public static (string Peer, IPEndPoint? Endpoint) ReadPeerAddress(byte[] frame)
+    {
+        using var reader = new BinaryReader(new MemoryStream(frame, writable: false));
+        _ = reader.ReadUInt32();
+        var peer = SoulseekWireReader.ReadText(reader);
+        var address = ReadIPv4(reader);
+        var port = reader.ReadUInt32();
+        // Later servers may append obfuscation fields. Use only the advertised plain endpoint.
+        return (peer, port is > 0 and <= ushort.MaxValue ? new IPEndPoint(address, (int)port) : null);
+    }
 
     public static SoulseekPeerInvitation? ReadPeerInvitation(byte[] frame)
     {

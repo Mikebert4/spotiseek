@@ -24,6 +24,7 @@ internal sealed class SoulseekIncomingConnections : IAsyncDisposable
     private bool _closing;
 
     public IPEndPoint Endpoint { get; }
+    internal static bool SameAddress(IPAddress first, IPAddress second) => first.MapToIPv6().Equals(second.MapToIPv6());
 
     public SoulseekIncomingConnections(int handshakeSlots = 8, TimeSpan? handshakeTimeout = null,
         Func<Stream, string, CancellationToken, Task>? receivePeerSearch = null)

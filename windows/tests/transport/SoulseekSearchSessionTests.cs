@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
@@ -202,6 +203,161 @@ public sealed class SoulseekSearchSessionTests
         await fixture.ExpectClosedAsync(fixture.ServerWire);
     }
 
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task BatchSearchesAndReceivesAFileThroughTheSameNativeSession(bool indirect, bool cancel)
+    {
+        const string uri = "spotify:track:fixture";
+        const string remotePath = "Music\\LUCØ – Superstar.mp3";
+        const uint transferToken = 0x1122AABB;
+        const uint fileCallbackToken = 0x4CB2D506;
+        await using var fixture = new SearchFixture();
+        using var library = new LibraryFixture();
+        using var history = SpotifyNativeDownloadHistory.Open(library.Paths);
+        var session = await fixture.ConnectAsync();
+        await using var broker = new SpotifySeekSearchBroker(session, new SpotifySeekSearchPacer());
+        var batch = new SpotifyNativeDownloadBatch(new SpotifyTrackSearchCoordinator(broker), session.DownloadAsync,
+            history: history);
+        var track = new SpotifyTrackMetadata("LUCØ", "Superstar", 210_000);
+        var item = new SpotifyNativeDownloadItem(new SpotifyTrackSearchRequest(track, ".mp3"),
+            Identity: new SpotifyNativeDownloadIdentity(uri, library.Music));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(fixture.Deadline);
+        var startedWriting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = batch.RunAsync([item], 1, (_, progress) =>
+        {
+            if (progress.Transfer is { ReceivedBytes: > 0 }) startedWriting.TrySetResult();
+        }, stop.Token);
+
+        var sent = await fixture.ReadSearchAsync();
+        Assert.AreEqual("LUCØ Superstar", sent.Query);
+        using (var resultPeer = await fixture.OpenPeerAsync())
+        {
+            await fixture.SendResultAsync(resultPeer, sent.Token, remotePath);
+            await fixture.FinishPeerAsync(resultPeer);
+        }
+
+        using var uploader = new TcpListener(IPAddress.Loopback, 0);
+        uploader.Start();
+        using var unavailable = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+            { ExclusiveAddressUse = true };
+        unavailable.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var uploadAddress = (IPEndPoint)uploader.LocalEndpoint;
+        await fixture.ExpectAddressQueryAsync();
+        await fixture.SendPeerAddressAsync(indirect ? (IPEndPoint)unavailable.LocalEndPoint! : uploadAddress);
+
+        using var control = indirect
+            ? await fixture.OpenControlCallbackAsync(sent.Token)
+            : new PeerSocket(await uploader.AcceptSocketAsync(fixture.Deadline));
+        if (!indirect) await fixture.ExpectPeerInitAsync(control.Wire, "fixture", "P");
+        await fixture.ExpectQueueUploadAsync(control.Wire, remotePath);
+        await fixture.SendOfferAsync(control.Wire, remotePath, transferToken, 8);
+        await fixture.ExpectAllowedAsync(control.Wire, transferToken);
+
+        using var directFile = await fixture.OpenPeerAsync("F");
+        if (indirect)
+        {
+            using var wrongFile = await fixture.OpenIndirectPeerAsync(uploader, fileCallbackToken + 1, "F");
+            var wrongToken = new byte[sizeof(uint)];
+            BinaryPrimitives.WriteUInt32LittleEndian(wrongToken, fileCallbackToken + 1);
+            await wrongFile.Wire.WriteAsync(wrongToken, fixture.Deadline);
+            await fixture.ExpectClosedAsync(wrongFile.Wire);
+        }
+        using var reverseFile = indirect
+            ? await fixture.OpenIndirectPeerAsync(uploader, fileCallbackToken, "F") : null;
+        var file = reverseFile ?? directFile;
+        var rawToken = new byte[sizeof(uint)];
+        BinaryPrimitives.WriteUInt32LittleEndian(rawToken, transferToken);
+        await file.Wire.WriteAsync(rawToken, fixture.Deadline);
+        var offset = new byte[sizeof(ulong)];
+        await file.Wire.ReadExactlyAsync(offset, fixture.Deadline);
+        CollectionAssert.AreEqual(new byte[sizeof(ulong)], offset);
+        if (indirect)
+        {
+            // The reverse socket has won. A direct socket finishing its handshake now gets no offset.
+            await directFile.Wire.WriteAsync(rawToken, fixture.Deadline);
+            await fixture.ExpectClosedAsync(directFile.Wire);
+        }
+        var payload = new byte[] { 3, 4, 8, 9, 15, 16, 23, 42 };
+
+        if (cancel)
+        {
+            await file.Wire.WriteAsync(payload.AsMemory(0, 3), fixture.Deadline);
+            await startedWriting.Task.WaitAsync(fixture.Deadline);
+            stop.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => run);
+            Assert.IsEmpty(Directory.GetFiles(library.Music));
+            Assert.IsFalse(File.Exists(library.Paths.DownloadHistory));
+
+            var stillConnected = session.SearchAsync("After cancellation", SearchWindow, fixture.Deadline);
+            var after = await fixture.ReadSearchAsync();
+            using var peer = await fixture.OpenPeerAsync();
+            await fixture.SendResultAsync(peer, after.Token, "Other song.mp3");
+            await fixture.FinishPeerAsync(peer);
+            Assert.AreEqual("Other song.mp3", (await stillConnected).Single().File);
+        }
+        else
+        {
+            await file.Wire.WriteAsync(payload, fixture.Deadline);
+            var completed = (await run).Single();
+            Assert.AreEqual(SpotifyDownloadFileStatus.Downloaded, completed.Receipt);
+            Assert.AreEqual(1, completed.Attempts);
+            Assert.AreEqual(Peer, completed.Search?.SelectedSource?.User);
+            Assert.AreEqual(Path.Combine(library.Music, "LUCØ - Superstar.mp3"), completed.Path);
+            CollectionAssert.AreEqual(payload, await File.ReadAllBytesAsync(completed.Path!, fixture.Deadline));
+            Assert.IsTrue(File.Exists(library.Paths.DownloadHistory));
+            var reused = await history.ReuseAsync(item.Identity!, item.Search, fixture.Deadline);
+            Assert.AreEqual(SpotifyDownloadFileStatus.Exists, reused?.Status);
+        }
+
+        await fixture.ExpectClosedAsync(file.Wire);
+        await fixture.ExpectClosedAsync(control.Wire);
+    }
+
+    [TestMethod]
+    public async Task CancellingAnAddressWaiterDoesNotResendOrReassignItsOutstandingReply()
+    {
+        const string path = "Music\\Fixture.mp3";
+        await using var fixture = new SearchFixture();
+        using var library = new LibraryFixture();
+        Directory.CreateDirectory(library.Music);
+        var session = await fixture.ConnectAsync();
+        var source = new SoulseekTrackSource(Peer, path, 8, SlotsAvailable: true);
+        using var stopFirst = CancellationTokenSource.CreateLinkedTokenSource(fixture.Deadline);
+        var first = session.DownloadAsync(source, Path.Combine(library.Music, "First.mp3"), new SoulseekTransferBudget(),
+            _ => { }, stopFirst.Token, null);
+        await fixture.ExpectAddressQueryAsync();
+        stopFirst.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => first);
+
+        var second = session.DownloadAsync(source, Path.Combine(library.Music, "Second.mp3"), new SoulseekTransferBudget(),
+            _ => { }, fixture.Deadline, null);
+        using var uploader = new TcpListener(IPAddress.Loopback, 0);
+        uploader.Start();
+        await fixture.SendPeerAddressAsync((IPEndPoint)uploader.LocalEndpoint);
+        using var control = new PeerSocket(await uploader.AcceptSocketAsync(fixture.Deadline));
+        await fixture.ExpectPeerInitAsync(control.Wire, "fixture", "P");
+        await fixture.ExpectQueueUploadAsync(control.Wire, path);
+
+        using var stopQueued = CancellationTokenSource.CreateLinkedTokenSource(fixture.Deadline);
+        var queued = session.DownloadAsync(source, Path.Combine(library.Music, "Third.mp3"), new SoulseekTransferBudget(),
+            _ => { }, stopQueued.Token, null);
+        stopQueued.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => queued);
+        await SoulseekTestWire.WriteAsync(control.Wire, writer =>
+        {
+            writer.Write(50U);
+            SoulseekTestWire.WriteText(writer, path);
+            SoulseekTestWire.WriteText(writer, "Fixture refused");
+        }, fixture.Deadline);
+        await Assert.ThrowsExactlyAsync<SoulseekPeerTransferException>(() => second);
+        await fixture.ExpectClosedAsync(control.Wire);
+        await session.DisposeAsync();
+        await fixture.ExpectClosedAsync(fixture.ServerWire);
+        Assert.IsEmpty(Directory.GetFiles(library.Music));
+    }
+
     private sealed class SearchFixture : IAsyncDisposable
     {
         private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(10));
@@ -282,7 +438,7 @@ public sealed class SoulseekSearchSessionTests
             }
         }
 
-        public async Task<PeerSocket> OpenPeerAsync()
+        public async Task<PeerSocket> OpenPeerAsync(string type = "P")
         {
             var peer = await OpenSocketAsync();
             try
@@ -291,7 +447,7 @@ public sealed class SoulseekSearchSessionTests
                 {
                     writer.Write((byte)1);
                     SoulseekTestWire.WriteText(writer, Peer);
-                    SoulseekTestWire.WriteText(writer, "P");
+                    SoulseekTestWire.WriteText(writer, type);
                     writer.Write(0U);
                 }, Deadline);
                 return peer;
@@ -307,12 +463,19 @@ public sealed class SoulseekSearchSessionTests
         {
             using var uploader = new TcpListener(IPAddress.Loopback, 0);
             uploader.Start();
-            await InviteAsync((IPEndPoint)uploader.LocalEndpoint, 0x12A4B6C8);
+            return await OpenIndirectPeerAsync(uploader, 0x12A4B6C8, "P");
+        }
+
+        public async Task<PeerSocket> OpenIndirectPeerAsync(TcpListener uploader, uint callbackToken, string type)
+        {
+            await InviteAsync((IPEndPoint)uploader.LocalEndpoint, callbackToken, type);
             var peer = new PeerSocket(await uploader.AcceptSocketAsync(Deadline));
             try
             {
-                var handshake = await SoulseekTestWire.ReadAsync(peer.Wire, sizeof(byte), Deadline);
-                CollectionAssert.AreEqual(new byte[] { 0, 0xC8, 0xB6, 0xA4, 0x12 }, handshake);
+                using var handshake = await ReadMessageAsync(peer.Wire, sizeof(byte));
+                Assert.AreEqual(0, handshake.ReadByte());
+                Assert.AreEqual(callbackToken, handshake.ReadUInt32());
+                Assert.AreEqual(handshake.BaseStream.Length, handshake.BaseStream.Position);
                 return peer;
             }
             catch
@@ -320,6 +483,88 @@ public sealed class SoulseekSearchSessionTests
                 peer.Dispose();
                 throw;
             }
+        }
+
+        public async Task<PeerSocket> OpenControlCallbackAsync(uint searchToken)
+        {
+            using var request = await ReadServerMessageAsync();
+            Assert.AreEqual(18U, request.ReadUInt32());
+            var callbackToken = request.ReadUInt32();
+            Assert.AreNotEqual(searchToken, callbackToken);
+            Assert.AreEqual(Peer, ReadText(request));
+            Assert.AreEqual("P", ReadText(request));
+            Assert.AreEqual(request.BaseStream.Length, request.BaseStream.Position);
+            var peer = await OpenSocketAsync();
+            try
+            {
+                await SoulseekTestWire.WriteAsync(peer.Wire, writer =>
+                {
+                    writer.Write((byte)0);
+                    writer.Write(callbackToken);
+                }, Deadline);
+                return peer;
+            }
+            catch
+            {
+                peer.Dispose();
+                throw;
+            }
+        }
+
+        public async Task ExpectAddressQueryAsync()
+        {
+            using var request = await ReadServerMessageAsync();
+            Assert.AreEqual(3U, request.ReadUInt32());
+            Assert.AreEqual(Peer, ReadText(request));
+            Assert.AreEqual(request.BaseStream.Length, request.BaseStream.Position);
+        }
+
+        public Task SendPeerAddressAsync(IPEndPoint endpoint) =>
+            SoulseekTestWire.WriteAsync(ServerWire, writer =>
+            {
+                writer.Write(3U);
+                SoulseekTestWire.WriteText(writer, Peer);
+                writer.Write(0x7F000001U);
+                writer.Write((uint)endpoint.Port);
+                writer.Write(0U);
+                writer.Write((ushort)0);
+            }, Deadline);
+
+        public async Task ExpectPeerInitAsync(Stream wire, string user, string type)
+        {
+            using var request = await ReadMessageAsync(wire, sizeof(byte));
+            Assert.AreEqual(1, request.ReadByte());
+            Assert.AreEqual(user, ReadText(request));
+            Assert.AreEqual(type, ReadText(request));
+            Assert.AreEqual(0U, request.ReadUInt32());
+            Assert.AreEqual(request.BaseStream.Length, request.BaseStream.Position);
+        }
+
+        public async Task ExpectQueueUploadAsync(Stream wire, string path)
+        {
+            using var request = await ReadMessageAsync(wire, sizeof(uint));
+            Assert.AreEqual(43U, request.ReadUInt32());
+            Assert.AreEqual(path, ReadText(request));
+            Assert.AreEqual(request.BaseStream.Length, request.BaseStream.Position);
+        }
+
+        public Task SendOfferAsync(Stream wire, string path, uint transferToken, ulong size) =>
+            SoulseekTestWire.WriteAsync(wire, writer =>
+            {
+                writer.Write(40U);
+                writer.Write(1U);
+                writer.Write(transferToken);
+                SoulseekTestWire.WriteText(writer, path);
+                writer.Write(size);
+            }, Deadline);
+
+        public async Task ExpectAllowedAsync(Stream wire, uint transferToken)
+        {
+            using var response = await ReadMessageAsync(wire, sizeof(uint));
+            Assert.AreEqual(41U, response.ReadUInt32());
+            Assert.AreEqual(transferToken, response.ReadUInt32());
+            Assert.AreEqual(1, response.ReadByte());
+            Assert.AreEqual(response.BaseStream.Length, response.BaseStream.Position);
         }
 
         public Task SendResultAsync(PeerSocket socket, uint token, string path, ulong size = 8, string claimedPeer = Peer) =>
@@ -393,8 +638,10 @@ public sealed class SoulseekSearchSessionTests
             }
         }
 
-        private async Task<BinaryReader> ReadServerMessageAsync() =>
-            new(new MemoryStream(await SoulseekTestWire.ReadAsync(ServerWire, sizeof(uint), Deadline), writable: false));
+        private Task<BinaryReader> ReadServerMessageAsync() => ReadMessageAsync(ServerWire, sizeof(uint));
+
+        private async Task<BinaryReader> ReadMessageAsync(Stream wire, int minimumBodyLength) =>
+            new(new MemoryStream(await SoulseekTestWire.ReadAsync(wire, minimumBodyLength, Deadline), writable: false));
 
         private static string ReadText(BinaryReader reader) =>
             System.Text.Encoding.UTF8.GetString(reader.ReadBytes(checked((int)reader.ReadUInt32())));
@@ -413,5 +660,13 @@ public sealed class SoulseekSearchSessionTests
         public Socket Socket { get; } = socket;
         public NetworkStream Wire { get; } = new(socket, ownsSocket: true);
         public void Dispose() => Wire.Dispose();
+    }
+
+    private sealed class LibraryFixture : IDisposable
+    {
+        private readonly string _root = Directory.CreateTempSubdirectory("spotifyseek-session-library-").FullName;
+        public string Music => Path.Combine(_root, "Music");
+        public SpotifySeekDataPaths Paths => SpotifySeekDataPaths.FromArguments(_root);
+        public void Dispose() => Directory.Delete(_root, recursive: true);
     }
 }

@@ -8,9 +8,6 @@ namespace SpotifySeek.Native.Tests.Transport;
 internal static class SoulseekFileTransferProbe
 {
     private const byte PeerInit = 1;
-    private const uint TransferRequest = 40;
-    private const uint TransferResponse = 41;
-    private const uint QueueUpload = 43;
     private const ulong MaximumFixtureBytes = 16 * 1024 * 1024;
 
     public static async Task<SpotifyDownloadFileStatus> DownloadAsync(
@@ -42,20 +39,11 @@ internal static class SoulseekFileTransferProbe
             using var controlClient = await ConnectControlAsync(
                 peerEndpoint, ownedFileListener, localUser, expectedPeer, rendezvous, sharedListener, attemptToken);
             using var control = controlClient.GetStream();
-            await SoulseekTestWire.WriteAsync(control, writer =>
-            {
-                writer.Write(QueueUpload);
-                SoulseekTestWire.WriteText(writer, source.RemotePath);
-            }, attemptToken);
+            await SoulseekFileTransferProtocol.WriteQueueUploadAsync(control, source.RemotePath, attemptToken);
 
-            var token = await ReadUploadRequestAsync(control, source, attemptToken);
+            var token = await SoulseekFileTransferProtocol.ReadOfferAsync(control, source.RemotePath, source.Size, attemptToken);
             using var registration = sharedListener?.ExpectFile(peerEndpoint.Address, expectedPeer, token);
-            await SoulseekTestWire.WriteAsync(control, writer =>
-            {
-                writer.Write(TransferResponse);
-                writer.Write(token);
-                writer.Write((byte)1);
-            }, attemptToken);
+            await SoulseekFileTransferProtocol.WriteAllowedAsync(control, token, attemptToken);
 
             using var fileClient = await OpenFileSocketAsync(
                 ownedFileListener, peerEndpoint.Address, expectedPeer, token, rendezvous, registration, attemptToken);
@@ -87,13 +75,7 @@ internal static class SoulseekFileTransferProbe
                     rendezvous, listener, endpoint.Address, expectedPeer, cancellationToken, callback);
             }
 
-            await SoulseekTestWire.WriteAsync(direct.GetStream(), writer =>
-            {
-                writer.Write(PeerInit);
-                SoulseekTestWire.WriteText(writer, localUser);
-                SoulseekTestWire.WriteText(writer, "P");
-                writer.Write(0U);
-            }, cancellationToken);
+            await SoulseekFileTransferProtocol.WritePeerInitAsync(direct.GetStream(), localUser, cancellationToken);
             return direct;
         }
         catch
@@ -101,22 +83,6 @@ internal static class SoulseekFileTransferProbe
             direct.Dispose();
             throw;
         }
-    }
-
-    private static async Task<uint> ReadUploadRequestAsync(
-        Stream control, SoulseekPeerFile source, CancellationToken cancellationToken)
-    {
-        var body = await SoulseekTestWire.ReadAsync(control, sizeof(uint), cancellationToken);
-        using var reader = new BinaryReader(new MemoryStream(body, writable: false));
-        if (reader.ReadUInt32() != TransferRequest || reader.ReadUInt32() != 1)
-            throw new InvalidDataException("Expected a peer upload request.");
-        var token = reader.ReadUInt32();
-        var remotePath = SoulseekTestWire.ReadText(reader);
-        var size = reader.ReadUInt64();
-        if (!string.Equals(remotePath, source.RemotePath, StringComparison.Ordinal) ||
-            size != source.Size || reader.BaseStream.Position != body.Length)
-            throw new InvalidDataException("The upload request does not match the selected file and size.");
-        return token;
     }
 
     private static async Task<TcpClient> AcceptFileSocketAsync(
