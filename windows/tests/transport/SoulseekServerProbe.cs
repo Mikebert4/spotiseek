@@ -22,55 +22,25 @@ internal static class SoulseekServerProbe
         using var client = new TcpClient(server.AddressFamily);
         await client.ConnectAsync(server, cancellationToken);
         await using var wire = client.GetStream();
-        await WriteFrameAsync(wire, LoginCode, writer =>
+        await SoulseekTestWire.WriteAsync(wire, writer =>
         {
-            WriteText(writer, user);
-            WriteText(writer, password);
+            writer.Write(LoginCode);
+            SoulseekTestWire.WriteText(writer, user);
+            SoulseekTestWire.WriteText(writer, password);
             writer.Write(majorVersion);
-            WriteText(writer, LoginChecksum(user, password));
+            SoulseekTestWire.WriteText(writer, LoginChecksum(user, password));
             writer.Write(minorVersion);
         }, cancellationToken);
 
         if (!await ReadLoginResultAsync(wire, cancellationToken)) return false;
 
-        await WriteFrameAsync(wire, FileSearchCode, writer =>
+        await SoulseekTestWire.WriteAsync(wire, writer =>
         {
+            writer.Write(FileSearchCode);
             writer.Write(token);
-            WriteText(writer, query);
+            SoulseekTestWire.WriteText(writer, query);
         }, cancellationToken);
         return true;
-    }
-
-    private static async Task WriteFrameAsync(Stream wire, uint code, Action<BinaryWriter> writeBody,
-        CancellationToken cancellationToken)
-    {
-        using var packet = new MemoryStream();
-        using var writer = new BinaryWriter(packet, Utf8, leaveOpen: true);
-        try
-        {
-            writer.Write(0U);
-            writer.Write(code);
-            writeBody(writer);
-            var length = checked((int)packet.Length);
-            packet.Position = 0;
-            writer.Write((uint)(length - sizeof(uint)));
-            await wire.WriteAsync(packet.GetBuffer().AsMemory(0, length), cancellationToken);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(packet.GetBuffer().AsSpan(0, checked((int)packet.Length)));
-        }
-    }
-
-    private static void WriteText(BinaryWriter writer, string text)
-    {
-        var bytes = Utf8.GetBytes(text);
-        try
-        {
-            writer.Write((uint)bytes.Length);
-            writer.Write(bytes);
-        }
-        finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
     private static string LoginChecksum(string user, string password)
@@ -89,17 +59,17 @@ internal static class SoulseekServerProbe
 
     internal static async Task<bool> ReadLoginResultAsync(Stream wire, CancellationToken cancellationToken)
     {
-        var body = await SoulseekFrameReader.ReadAsync(wire, sizeof(uint) + sizeof(byte), cancellationToken);
+        var body = await SoulseekTestWire.ReadAsync(wire, sizeof(uint) + sizeof(byte), cancellationToken);
         using var reader = new BinaryReader(new MemoryStream(body, writable: false), Utf8);
         if (reader.ReadUInt32() != LoginCode)
             throw new InvalidDataException("The server sent an unexpected message before login.");
 
         var result = ReadFlag(reader);
-        SkipText(reader);
+        _ = SoulseekTestWire.ReadText(reader);
         if (result)
         {
             _ = reader.ReadUInt32(); // IP address reported by the server.
-            SkipText(reader); // Password checksum returned in the protocol reply.
+            _ = SoulseekTestWire.ReadText(reader); // Password checksum returned in the protocol reply.
             _ = ReadFlag(reader); // Supporter flag.
         }
         return result;
@@ -111,13 +81,4 @@ internal static class SoulseekServerProbe
         1 => true,
         _ => throw new InvalidDataException("The server sent an invalid flag.")
     };
-
-    private static void SkipText(BinaryReader reader)
-    {
-        var length = reader.ReadUInt32();
-        var stream = reader.BaseStream;
-        if (length > stream.Length - stream.Position)
-            throw new InvalidDataException("The server sent an invalid string length.");
-        stream.Position += length;
-    }
 }

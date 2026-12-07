@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
-using System.Text;
 
 namespace SpotifySeek.Native.Tests.Transport;
 
@@ -16,10 +15,8 @@ internal static class SoulseekPeerSearchProbe
     private const uint FileSearchResponse = 9;
     private const int ZlibEnvelopeBytes = 6;
     private const int MaximumDecodedBytes = 4 * 1024 * 1024;
-    private const int MaximumTextBytes = 16 * 1024;
     private const int MaximumFiles = 5000;
     private const int MaximumAttributes = 128;
-    private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
     public static async Task<SoulseekPeerSearchReply?> ReadAsync(
         Stream wire, string expectedPeer, uint expectedToken, CancellationToken cancellationToken,
@@ -28,16 +25,16 @@ internal static class SoulseekPeerSearchProbe
         if (decodedByteLimit is < 1 or > MaximumDecodedBytes)
             throw new ArgumentOutOfRangeException(nameof(decodedByteLimit));
 
-        var frame = await SoulseekFrameReader.ReadAsync(wire, sizeof(uint) + ZlibEnvelopeBytes, cancellationToken);
+        var frame = await SoulseekTestWire.ReadAsync(wire, sizeof(uint) + ZlibEnvelopeBytes, cancellationToken);
         if (BinaryPrimitives.ReadUInt32LittleEndian(frame) != FileSearchResponse)
             throw new InvalidDataException("The peer sent an unexpected message type.");
 
         using var decoded = new MemoryStream();
         Inflate(frame, decoded, decodedByteLimit, cancellationToken);
         decoded.Position = 0;
-        using var reader = new BinaryReader(decoded, Utf8);
+        using var reader = new BinaryReader(decoded);
 
-        var peer = ReadText(reader);
+        var peer = SoulseekTestWire.ReadText(reader);
         var token = reader.ReadUInt32();
         if (!string.Equals(peer, expectedPeer, StringComparison.Ordinal) || token != expectedToken)
             return null;
@@ -77,11 +74,11 @@ internal static class SoulseekPeerSearchProbe
         if (reader.ReadByte() is not (0 or 1))
             throw new InvalidDataException("The peer sent an unknown file marker.");
 
-        var remotePath = ReadText(reader);
+        var remotePath = SoulseekTestWire.ReadText(reader);
         if (string.IsNullOrWhiteSpace(remotePath))
             throw new InvalidDataException("The peer sent an empty file path.");
         var size = reader.ReadUInt64();
-        _ = ReadText(reader); // Historical extension field.
+        _ = SoulseekTestWire.ReadText(reader); // Historical extension field.
         var attributeCount = ReadCount(reader, MaximumAttributes);
         uint? bitrate = null;
         uint? duration = null;
@@ -94,18 +91,6 @@ internal static class SoulseekPeerSearchProbe
         }
 
         return new SoulseekPeerFile(remotePath, size, bitrate, duration);
-    }
-
-    private static string ReadText(BinaryReader reader)
-    {
-        var length = ReadCount(reader, MaximumTextBytes);
-        if (length > reader.BaseStream.Length - reader.BaseStream.Position)
-            throw new InvalidDataException("The peer sent a truncated string.");
-        try { return Utf8.GetString(reader.ReadBytes(length)); }
-        catch (DecoderFallbackException exception)
-        {
-            throw new InvalidDataException("The peer sent a string that is invalid UTF-8.", exception);
-        }
     }
 
     private static int ReadCount(BinaryReader reader, int maximum)
