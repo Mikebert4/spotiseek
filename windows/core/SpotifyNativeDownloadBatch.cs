@@ -9,7 +9,7 @@ internal sealed record SpotifyNativeDownloadItem(
 
 internal sealed record SpotifyNativeDownloadResult(
     SpotifyDownloadFileStatus? Receipt, int Attempts, SpotifyTrackSearchOutcome? Search, SpotifyTrackSearchError? Error,
-    string? Path = null, string? ReviewId = null);
+    string? Path = null, string? ReviewId = null, string? FileRevision = null);
 
 internal sealed record SpotifyNativeDownloadProgress(
     int Attempt, SpotifyTrackSearchProgress? Search, SoulseekTransferStatus? Transfer, double? ExpectedBytes = null, bool Skipping = false);
@@ -36,11 +36,8 @@ internal sealed class SpotifyNativeDownloadBatch(
     SpotifyTrackSearchCoordinator search, SoulseekDownloadAttempt download,
     SoulseekTransferTiming? timing = null, TimeProvider? timeProvider = null, SpotifyNativeDownloadHistory? history = null)
 {
-    public SpotifyNativeMatchReviews MatchReviews => history?.MatchReviews
-        ?? throw new InvalidOperationException("Match reviews require an owned history store.");
-
-    public SpotifyNativeSkippedSongs SkippedSongs => history?.SkippedSongs
-        ?? throw new InvalidOperationException("Skipped songs require an owned history store.");
+    public SpotifyNativeDownloadHistory History => history
+        ?? throw new InvalidOperationException("Download library commands require an owned history store.");
 
     private const int MaximumAttempts = 4;
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _reservedSources = new(StringComparer.OrdinalIgnoreCase);
@@ -124,7 +121,7 @@ internal sealed class SpotifyNativeDownloadBatch(
         if (item.Identity is not { } identity)
             return await RunItemAsync(item, budget, report, cancellationToken).ConfigureAwait(false);
 
-        var store = history ?? throw new InvalidOperationException("A library download requires an owned history store.");
+        var store = History;
         SpotifyNativeSkippedSongs.ActiveSong? activity;
         try { activity = store.SkippedSongs.TryAdmit(identity.Uri, cancellationToken); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -190,7 +187,7 @@ internal sealed class SpotifyNativeDownloadBatch(
         try
         {
             var reused = await historyStore.ReuseAsync(identity, request, cancellationToken, commit).ConfigureAwait(false);
-            if (reused is not null) completed = new(reused.Status, 0, null, null, reused.Path);
+            if (reused is not null) completed = new(reused.Status, 0, null, null, reused.Path, FileRevision: reused.FileRevision);
             else
             {
                 var pending = item.Review is null ? reviews?.Find(identity, request.PreferredFormat) : null;
@@ -202,8 +199,10 @@ internal sealed class SpotifyNativeDownloadBatch(
                     var match = status == SpotifyDownloadFileStatus.Downloaded ? completed.Search : null;
                     try
                     {
-                        await historyStore.RecordCompletedAsync(identity.Uri, request.PreferredFormat, destination, match?.SelectedSource,
-                            match?.Match, status == SpotifyDownloadFileStatus.Exists ? request : null).ConfigureAwait(false);
+                        var revision = await historyStore.RecordCompletedAsync(identity.Uri, request.PreferredFormat, destination,
+                            match?.SelectedSource, match?.Match, status == SpotifyDownloadFileStatus.Exists ? request : null)
+                            .ConfigureAwait(false);
+                        completed = completed with { FileRevision = revision };
                     }
                     catch (Exception error) when (error is not SpotifyRejectedDownloadException && (error is IOException or UnauthorizedAccessException))
                     {

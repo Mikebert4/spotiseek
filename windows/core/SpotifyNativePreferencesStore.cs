@@ -58,7 +58,7 @@ public sealed class SpotifyNativePreferencesStore(string path)
     private static string ReadString(JsonElement root, string name) =>
         root.TryGetProperty(name, out var node) && node.ValueKind == JsonValueKind.String ? node.GetString() ?? string.Empty : string.Empty;
 
-    private static void Validate(SpotifyNativePreferences preferences)
+    internal static void Validate(SpotifyNativePreferences preferences)
     {
         if (!Formats.Contains(preferences.FileTypePreference))
             throw new InvalidDataException("The native audio format setting is invalid. It has been left unchanged.");

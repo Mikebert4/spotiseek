@@ -5,7 +5,8 @@ using System.Text.Json.Serialization;
 namespace SpotifySeek.Native.Core;
 
 public sealed record SpotifyWorkerTrackStatus(string Id, string State, int? Percent, string Message, string? ReviewId = null, string? FileRevision = null, string? Uri = null);
-public sealed record SpotifyWorkerPreview(IReadOnlyList<SpotifyWorkerTrackStatus> Rows, string Directory);
+public sealed record SpotifyWorkerPreview(IReadOnlyList<SpotifyWorkerTrackStatus> Rows, string Directory,
+    long? SettingsRevision = null, long? SkipRevision = null);
 public sealed record SpotifyWorkerSettings(string ParentFolder, int ParallelDownloads, long Revision = 0);
 public sealed record SpotifyWorkerSkipSnapshot(long Revision, IReadOnlyList<SpotifyWorkerSkippedTrack> Tracks);
 public sealed class SpotifyWorkerSkippedTrack(string uri, string artist, string title, string? skippedAt)
@@ -82,7 +83,7 @@ public sealed record SpotifyWorkerJobSnapshot(
     string State,
     int Total,
     int Processed,
-    IReadOnlyList<SpotifyWorkerTrackStatus> Tracks);
+    IReadOnlyList<SpotifyWorkerTrackStatus> Tracks, string? Directory = null);
 
 /// <summary>Calls the worker over the transport supplied by the native application.</summary>
 public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
@@ -110,7 +111,7 @@ public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
         var payload = new
         {
             tracks = tracks.Select(ToWorkerTrack),
-            playlistId = playlist.IsLikedSongs ? "__liked_songs__" : playlist.Id,
+            playlistId = SpotifyNativeDownloadPaths.PlaylistId(playlist),
             playlistName = playlist.Name,
             fileTypePreference,
             existingAction
@@ -190,7 +191,7 @@ public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
         var payload = new
         {
             tracks = tracks.Select(ToWorkerTrack),
-            playlistId = playlist.IsLikedSongs ? "__liked_songs__" : playlist.Id,
+            playlistId = SpotifyNativeDownloadPaths.PlaylistId(playlist),
             playlistName = playlist.Name,
             fileTypePreference,
             parallelDownloads,
@@ -277,7 +278,7 @@ public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
         using var response = await _httpClient.PostAsJsonAsync(new Uri(WorkerRoot, "tracks/wrong-version"), new
         {
             track = ToWorkerTrack(track),
-            playlistId = playlist.IsLikedSongs ? "__liked_songs__" : playlist.Id,
+            playlistId = SpotifyNativeDownloadPaths.PlaylistId(playlist),
             playlistName = playlist.Name,
             fileTypePreference,
             expectedFileRevision
@@ -341,7 +342,7 @@ public sealed class SpotifyWorkerApiClient(HttpClient httpClient)
             ReadString(job, "state"),
             ReadInt(job, "total"),
             ReadInt(job, "processed"),
-            tracks);
+            tracks, ReadString(job, "directory"));
     }
 
     private static SpotifyWorkerSkipSnapshot ReadSkipSnapshot(JsonElement root, JsonElement tracks) => new(

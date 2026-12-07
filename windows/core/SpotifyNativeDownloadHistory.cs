@@ -1,11 +1,12 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
+using System.Globalization;
 
 namespace SpotifySeek.Native.Core;
 
 internal sealed record SpotifyNativeDownloadIdentity(string Uri, string Directory, string ExistingAction = "copy");
-internal sealed record SpotifyDownloadReuseResult(string Path, SpotifyDownloadFileStatus Status);
+internal sealed record SpotifyDownloadReuseResult(string Path, SpotifyDownloadFileStatus Status, string? FileRevision = null);
+internal sealed record SpotifyKnownDownload(string Path, bool InDestination, bool Rejected, string Revision);
 
 internal sealed class SpotifyRejectedDownloadException()
     : IOException("A previously rejected version is in this folder. Preserve it before trying another source.");
@@ -24,11 +25,14 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
     private readonly JsonObject _tracks;
     private readonly Lazy<SpotifyNativeMatchReviews> _matchReviews;
     private readonly Lazy<SpotifyNativeSkippedSongs> _skippedSongs;
+    private readonly SpotifySeekDataPaths _paths;
+    private SpotifyNativeDownloadSettings? _settings;
 
     private SpotifyNativeDownloadHistory(string filename, FileStream lease, JsonObject document, JsonObject tracks,
         SpotifyPartialFileJournal partials, SpotifyPartialRecovery recovery, SpotifySeekDataPaths paths)
     {
         _filename = filename;
+        _paths = paths;
         _lease = lease;
         _document = document;
         _tracks = tracks;
@@ -42,6 +46,18 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
     public SpotifyPartialRecovery Recovery { get; }
     public SpotifyNativeMatchReviews MatchReviews => _matchReviews.Value;
     public SpotifyNativeSkippedSongs SkippedSongs => _skippedSongs.Value;
+
+    public async Task<SpotifyNativeDownloadSettings> OpenSettingsAsync(string windowsMusicFolder, string legacyMusicFolder,
+        CancellationToken cancellationToken)
+    {
+        await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return _settings ??= await SpotifyNativeDownloadSettings.OpenAsync(_paths, windowsMusicFolder, legacyMusicFolder,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally { _stateGate.Release(); }
+    }
 
     public static SpotifyNativeDownloadHistory Open(SpotifySeekDataPaths paths) =>
         OpenOwned(paths, paths.AcquireWorkerLease());
@@ -114,17 +130,56 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
         }
     }
 
+    public async Task<SpotifyKnownDownload?> InspectAsync(SpotifyNativeDownloadIdentity identity, SpotifyTrackSearchRequest request,
+        CancellationToken cancellationToken)
+    {
+        var directory = SpotifyNativeDownloadPaths.NormaliseParent(identity.Directory);
+        var records = await ReadRecordsAsync(Key(identity.Uri, request.PreferredFormat), cancellationToken).ConfigureAwait(false);
+        using var known = FindFile(directory, request, records, includeElsewhere: true, cancellationToken);
+        return known is null ? null : new(known.Stream.Name, known.InDestination, known.Rejected, known.Stamp.Revision);
+    }
+
     public async Task<SpotifyDownloadReuseResult?> ReuseAsync(
         SpotifyNativeDownloadIdentity identity, SpotifyTrackSearchRequest request, CancellationToken cancellationToken, Action<Action>? commit = null)
     {
         var key = Key(identity.Uri, request.PreferredFormat);
-        if (!Path.IsPathFullyQualified(identity.Directory))
-            throw new ArgumentException("The playlist directory must be absolute.", nameof(identity));
         if (identity.ExistingAction is not ("copy" or "skip" or "download"))
             throw new ArgumentException("The existing-file action is invalid.", nameof(identity));
-        var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(identity.Directory));
+        var directory = SpotifyNativeDownloadPaths.NormaliseParent(identity.Directory);
         Directory.CreateDirectory(directory);
         var records = await ReadRecordsAsync(key, cancellationToken).ConfigureAwait(false);
+        using var known = FindFile(directory, request, records, identity.ExistingAction != "download", cancellationToken);
+        if (known is null) return null;
+
+        var source = known.Stream;
+        if (known.InDestination)
+        {
+            if (known.Rejected) throw new SpotifyRejectedDownloadException();
+            await RecordAsync(key, source.Name, known.Stamp, null, null, cancellationToken).ConfigureAwait(false);
+            return new(source.Name, SpotifyDownloadFileStatus.Exists, known.Stamp.Revision);
+        }
+        if (identity.ExistingAction == "skip") return new(source.Name, SpotifyDownloadFileStatus.ExistsElsewhere);
+
+        var destination = Path.Combine(directory, Path.GetFileName(source.Name));
+        var result = await SpotifySongFilePublisher.PublishAsync(destination, async (output, token) =>
+        {
+            await source.CopyToAsync(output, token).ConfigureAwait(false);
+            if (output.Length != known.Stamp.Size || FileStamp.Read(source) != known.Stamp)
+                throw new IOException("The known source changed while it was being copied.");
+        }, cancellationToken, journal: Partials, commit: commit).ConfigureAwait(false);
+        using var file = File.Open(destination, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var copied = result == SpotifyDownloadFileStatus.Downloaded;
+        var destinationStamp = FileStamp.Read(file);
+        if (!copied) CheckLocalRejection(destination, destinationStamp, records, request.Feedback);
+        await RecordAsync(key, destination, destinationStamp, copied ? known.Record?["source"] : null,
+            copied ? known.Record?["match"] : null, CancellationToken.None).ConfigureAwait(false);
+        return new(destination, copied ? SpotifyDownloadFileStatus.Copied : SpotifyDownloadFileStatus.Exists,
+            destinationStamp.Revision);
+    }
+
+    private static OpenDownload? FindFile(string directory, SpotifyTrackSearchRequest request, JsonObject[] records,
+        bool includeElsewhere, CancellationToken cancellationToken)
+    {
         var preferredFormats = new[] { request.PreferredFormat }.Concat(Formats).Distinct(StringComparer.Ordinal);
         var existing = records.Select(RecordPath).OfType<string>()
             .Where(path => SamePath(Path.GetDirectoryName(path), directory))
@@ -133,46 +188,36 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
         foreach (var path in existing)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var file = TryOpen(path);
-            if (file is null) continue;
-            var stamp = FileStamp.Read(file);
-            CheckLocalRejection(path, stamp, records, request.Feedback);
-            await RecordAsync(key, path, stamp, null, null, cancellationToken).ConfigureAwait(false);
-            return new(path, SpotifyDownloadFileStatus.Exists);
+            var found = OpenDownload.TryRead(path, inDestination: true);
+            if (found is null) continue;
+            try
+            {
+                found.Rejected = IsLocalRejection(path, found.Stamp, records, request.Feedback);
+                return found;
+            }
+            catch
+            {
+                found.Dispose();
+                throw;
+            }
         }
 
-        if (identity.ExistingAction == "download") return null;
+        if (!includeElsewhere) return null;
         foreach (var record in records)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var sourcePath = RecordPath(record);
-            if (sourcePath is null || Rejected(record, request.Feedback)) continue;
-            using var source = TryOpen(sourcePath);
-            if (source is null) continue;
-            var sourceStamp = FileStamp.Read(source);
-            if (!sourceStamp.Matches(record)) continue;
-            if (identity.ExistingAction == "skip")
-                return new(sourcePath, SpotifyDownloadFileStatus.ExistsElsewhere);
-
-            var destination = Path.Combine(directory, Path.GetFileName(sourcePath));
-            var result = await SpotifySongFilePublisher.PublishAsync(destination, async (output, token) =>
-            {
-                await source.CopyToAsync(output, token).ConfigureAwait(false);
-                if (output.Length != sourceStamp.Size || FileStamp.Read(source) != sourceStamp)
-                    throw new IOException("The known source changed while it was being copied.");
-            }, cancellationToken, journal: Partials, commit: commit).ConfigureAwait(false);
-            using var file = File.Open(destination, FileMode.Open, FileAccess.Read, FileShare.Read);
-            var copied = result == SpotifyDownloadFileStatus.Downloaded;
-            var destinationStamp = FileStamp.Read(file);
-            if (!copied) CheckLocalRejection(destination, destinationStamp, records, request.Feedback);
-            await RecordAsync(key, destination, destinationStamp, copied ? record["source"] : null,
-                copied ? record["match"] : null, CancellationToken.None).ConfigureAwait(false);
-            return new(destination, copied ? SpotifyDownloadFileStatus.Copied : SpotifyDownloadFileStatus.Exists);
+            var path = RecordPath(record);
+            if (path is null || SamePath(Path.GetDirectoryName(path), directory) || Rejected(record, request.Feedback))
+                continue;
+            var found = OpenDownload.TryRead(path, inDestination: false, record);
+            if (found is null) continue;
+            if (found.Stamp.Matches(record)) return found;
+            found.Dispose();
         }
         return null;
     }
 
-    public async Task RecordCompletedAsync(string uri, string preference, string path,
+    public async Task<string> RecordCompletedAsync(string uri, string preference, string path,
         SoulseekTrackSource? source, TrackMatchScore? match, SpotifyTrackSearchRequest? existing = null)
     {
         var sourceInfo = source is null ? null : JsonSerializer.SerializeToNode(new
@@ -191,6 +236,7 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
             CheckLocalRejection(file.Name, stamp, await ReadRecordsAsync(key, CancellationToken.None).ConfigureAwait(false),
                 existing.Feedback);
         await RecordAsync(key, file.Name, stamp, sourceInfo, matchInfo, CancellationToken.None).ConfigureAwait(false);
+        return stamp.Revision;
     }
 
     public async Task<SoulseekTrackSource?> ReadRecordedSourceAsync(string uri, string preference, string path)
@@ -265,15 +311,7 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
     {
         if (!Formats.Contains(format, StringComparer.Ordinal))
             throw new ArgumentException("The audio format is unsupported.", nameof(format));
-        var safe = Regex.Replace($"{track.Artist} - {track.Title}", "[<>:\"/\\\\|?*\\x00-\\x1f]", "_");
-        safe = Regex.Replace(safe, @"\s+", " ").Trim();
-        if (safe.Length > 120) safe = safe[..(char.IsHighSurrogate(safe[119]) ? 119 : 120)];
-        safe = safe.TrimEnd('.', ' ');
-        if (safe.Length == 0) safe = "Untitled";
-        if (Regex.IsMatch(safe, @"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
-            safe = ("_" + safe)[..Math.Min(safe.Length + 1, 120)].TrimEnd('.', ' ');
-        return safe + format;
+        return SpotifyNativeDownloadPaths.SafePart($"{track.Artist} - {track.Title}", 120) + format;
     }
 
     private static FileStream? TryOpen(string path)
@@ -318,9 +356,12 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
     private static void CheckLocalRejection(string path, FileStamp stamp, IEnumerable<JsonObject> records,
         TrackMatchFeedback? feedback)
     {
-        if (records.Any(record => SamePath(RecordPath(record), path) && stamp.Matches(record) && Rejected(record, feedback)))
-            throw new SpotifyRejectedDownloadException();
+        if (IsLocalRejection(path, stamp, records, feedback)) throw new SpotifyRejectedDownloadException();
     }
+
+    private static bool IsLocalRejection(string path, FileStamp stamp, IEnumerable<JsonObject> records,
+        TrackMatchFeedback? feedback) =>
+        records.Any(record => SamePath(RecordPath(record), path) && stamp.Matches(record) && Rejected(record, feedback));
 
     private static bool Rejected(JsonObject record, TrackMatchFeedback? feedback)
     {
@@ -356,6 +397,28 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
         public int Users { get; set; }
     }
 
+    private sealed class OpenDownload(FileStream stream, FileStamp stamp, bool inDestination, JsonObject? record) : IDisposable
+    {
+        public FileStream Stream { get; } = stream;
+        public FileStamp Stamp { get; } = stamp;
+        public bool InDestination { get; } = inDestination;
+        public JsonObject? Record { get; } = record;
+        public bool Rejected { get; set; }
+        public static OpenDownload? TryRead(string path, bool inDestination, JsonObject? record = null)
+        {
+            var stream = TryOpen(path);
+            if (stream is null) return null;
+            try { return new(stream, FileStamp.Read(stream), inDestination, record); }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose() => Stream.Dispose();
+    }
+
     private readonly record struct FileStamp(long Size, double ModifiedMilliseconds)
     {
         public static FileStamp Read(FileStream file)
@@ -365,6 +428,8 @@ internal sealed class SpotifyNativeDownloadHistory : IDisposable
             if (remainder < 0) (seconds, remainder) = (seconds - 1, remainder + TimeSpan.TicksPerSecond);
             return new(file.Length, seconds * 1_000d + remainder / (double)TimeSpan.TicksPerMillisecond);
         }
+
+        public string Revision => string.Create(CultureInfo.InvariantCulture, $"{Size}:{ModifiedMilliseconds:R}");
 
         public bool Matches(JsonObject record) =>
             Size == Value<long>(record, "size") && ModifiedMilliseconds == Value<double>(record, "mtimeMs");
