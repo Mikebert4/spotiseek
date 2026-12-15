@@ -4,20 +4,31 @@ param(
     [string]$ProductName = 'SpotifySeek Installer Smoke',
     [switch]$ExpectPrivateNode,
     [switch]$TestInstalledFirstRun,
+    [switch]$CleanMachine,
+    [switch]$TestElevationDenial,
     [string]$UpgradeSetupPath,
     [string]$RejectedSetupPath
 )
 
 $ErrorActionPreference = 'Stop'
+if ($TestElevationDenial -and -not $CleanMachine) { throw 'Elevation denial must be tested on a clean machine.' }
+if ($CleanMachine) {
+    if ($UpgradeSetupPath -or $RejectedSetupPath -or $TestInstalledFirstRun -or $PSBoundParameters.ContainsKey('ProductName')) {
+        throw 'Clean-machine verification runs one unmodified production installer and its reinstall.'
+    }
+    $ProductName = 'SpotifySeek'
+    $ExpectPrivateNode = $true
+}
 if ($TestInstalledFirstRun -and (-not $ExpectPrivateNode -or -not $UpgradeSetupPath)) {
     throw 'Installed first-run smoke requires private Node and a separate upgrade installer.'
 }
 $setup = (Resolve-Path -LiteralPath $SetupPath).Path
 $rejectedSetup = if ($RejectedSetupPath) { (Resolve-Path -LiteralPath $RejectedSetupPath).Path }
 $upgradeSetup = if ($UpgradeSetupPath) { (Resolve-Path -LiteralPath $UpgradeSetupPath).Path } else { $setup }
+$installerIdentity = if ($CleanMachine) { 'SpotifySeek' } else { 'SpotifySeek Installer Smoke' }
 foreach ($candidate in @($setup, $rejectedSetup, $upgradeSetup)) {
-    if ($candidate -and ([string](Get-Item -LiteralPath $candidate).VersionInfo.ProductName).TrimEnd() -ne 'SpotifySeek Installer Smoke') {
-        throw 'The smoke test requires an installer compiled with the isolated smoke identity.'
+    if ($candidate -and ([string](Get-Item -LiteralPath $candidate).VersionInfo.ProductName).TrimEnd() -ne $installerIdentity) {
+        throw "Expected an installer with the '$installerIdentity' identity."
     }
 }
 $version = [version](Get-Item -LiteralPath $setup).VersionInfo.ProductVersion.Trim()
@@ -65,11 +76,39 @@ function Assert-InSmokeRoot {
     return $fullPath
 }
 
+function Get-SharedRuntimeInventory {
+    $dotnet = Join-Path $env:ProgramW6432 'dotnet\shared\Microsoft.WindowsDesktop.App'
+    $desktop = @(Get-ChildItem -LiteralPath $dotnet -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^11\.\d+\.\d+$' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'PresentationFramework.dll')) } |
+        Sort-Object { [version]$_.Name } -Descending)[0]
+    $windowsApp = @(Get-AppxPackage -Name 'Microsoft.WindowsAppRuntime.2' |
+        Where-Object { $_.Architecture -eq 'X64' -and [version]$_.Version -ge [version]'2.7.0.0' } |
+        Sort-Object { [version]$_.Version } -Descending)[0]
+    $vc = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
+    $vcVersion = if ($vc.Installed -eq 1) { [version]::new($vc.Major, $vc.Minor, $vc.Bld, $vc.Rbld) }
+    return [pscustomobject]@{
+        DotNet = $desktop.Name
+        WindowsApp = $windowsApp.Version
+        VCRedist = $vcVersion
+    }
+}
+
+function Assert-PrerequisitePlan {
+    param([string]$LogName, [string]$Expected)
+    $log = Get-Content -LiteralPath (Join-Path $runRoot $LogName) -Raw
+    if ($log -notmatch ('(?m)SpotifySeek prerequisite plan: ' + [regex]::Escape($Expected) + '\s*$')) {
+        throw "Incorrect prerequisite detection. See $LogName."
+    }
+    return $log
+}
+
 function Invoke-Setup {
     param([string[]]$AdditionalArguments, [string]$LogName, [string]$Installer = $setup, [int]$ExpectedExitCode = 0)
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="{0}"' -f $installDirectory),
         ('/LOG="{0}"' -f (Join-Path $runRoot $LogName))) + $AdditionalArguments
+    if ($CleanMachine) { $arguments += '/RESTARTEXITCODE=3010' }
     $process = Start-Process -FilePath $Installer -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+    if ($CleanMachine -and $process.ExitCode -eq 3010) { throw "The guest needs a restart to finish prerequisite installation. See $LogName." }
     if ($process.ExitCode -ne $ExpectedExitCode) { throw "SpotifySeek setup returned exit code $($process.ExitCode), expected $ExpectedExitCode. See $LogName." }
 }
 
@@ -131,6 +170,27 @@ if (Test-Path -LiteralPath $desktopLink) { throw "A '$ProductName' desktop short
 if (Test-Path -LiteralPath $runRoot) { throw 'The generated smoke-test directory already exists; refusing to reuse it.' }
 if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'The SpotifySeek installer executable does not exist.' }
 
+if ($CleanMachine) {
+    if (-not [Environment]::Is64BitProcess) { throw 'Run clean-machine verification in x64 PowerShell.' }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Start the clean-machine verification from a standard, non-elevated desktop session.'
+        }
+    }
+    finally { $identity.Dispose() }
+    if ((Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'SpotifySeek')) -or
+        (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\SpotifySeek'))) {
+        throw 'Use a disposable Windows account with no existing SpotifySeek data or installation.'
+    }
+    $inventory = Get-SharedRuntimeInventory
+    if ($inventory.DotNet -or $inventory.WindowsApp -or $inventory.VCRedist -ge [version]'14.52.37029.0') {
+        throw 'The test requires a fresh Windows image without suitable shared runtimes.'
+    }
+    Write-Output ('BEFORE {0}' -f ($inventory | ConvertTo-Json -Compress))
+}
+
 try {
     New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
     New-Item -ItemType Directory -Path $localFixtureDirectory -Force | Out-Null
@@ -148,7 +208,33 @@ try {
             throw 'Setup changed the app folder or registration after rejecting the fresh download.'
         }
     }
+    if ($TestElevationDenial) {
+        Write-Output 'Deny the first Microsoft permission prompt in the disposable guest.'
+        Invoke-Setup -AdditionalArguments @() -LogName 'prerequisite-elevation-denied.log' -ExpectedExitCode 7
+        $deniedLog = Assert-PrerequisitePlan -LogName 'prerequisite-elevation-denied.log' -Expected 'DotNet=1 WindowsApp=1 VCRedist=1 Node=1'
+        if ($deniedLog -notmatch 'needs permission to install the \.NET Desktop Runtime' -or
+            (Test-Path -LiteralPath $installDirectory) -or @(Get-SpotifySeekEntries).Count -ne 0 -or
+            (Test-Path -LiteralPath $startMenuLink) -or (Test-Path -LiteralPath $desktopLink)) {
+            throw 'Cancelling elevation failed to leave the app uninstalled.'
+        }
+        Write-Output 'PASS: denying prerequisite elevation left no app files, entry or shortcuts.'
+    }
     Invoke-Setup -AdditionalArguments @() -LogName 'install-default-tasks.log'
+    if ($CleanMachine) {
+        $installLog = Assert-PrerequisitePlan -LogName 'install-default-tasks.log' -Expected 'DotNet=1 WindowsApp=1 VCRedist=1 Node=1'
+        foreach ($runtime in 'DotNet', 'WindowsApp', 'VCRedist') {
+            if ($installLog -notmatch ("(?m)SpotifySeek prerequisite installer exit: $runtime=0\s*$")) {
+                throw "The expected successful installer exit for $runtime was absent."
+            }
+        }
+        $inventory = Get-SharedRuntimeInventory
+        if (-not $inventory.DotNet -or -not $inventory.WindowsApp -or $inventory.VCRedist -lt [version]'14.52.37029.0') {
+            throw 'Setup exited before all shared runtimes were available to the installing user.'
+        }
+        Write-Output ('AFTER {0}' -f ($inventory | ConvertTo-Json -Compress))
+        & (Join-Path $PSScriptRoot '..\ui\NativeShellSmoke.ps1') -ExecutablePath $installedExe -StartupTimeoutSeconds 120
+        if ($LASTEXITCODE -ne 0) { throw 'The production WinUI application did not start and exit on the clean guest.' }
+    }
     if (-not (Test-Path -LiteralPath $installedExe)) { throw 'The app executable was not installed.' }
     if (-not (Test-Path -LiteralPath $startMenuLink)) { throw 'The Start Menu shortcut was not installed.' }
     if (Test-Path -LiteralPath $desktopLink) { throw 'The optional desktop shortcut was created even though its task was unchecked.' }
@@ -200,6 +286,10 @@ try {
     [IO.File]::SetLastWriteTimeUtc($installedExe, [DateTime]::UtcNow.AddDays(-4))
     $previousAppWriteTime = (Get-Item -LiteralPath $installedExe).LastWriteTimeUtc
     Invoke-Setup -Installer $upgradeSetup -AdditionalArguments @('/TASKS=desktopicon') -LogName 'upgrade-with-desktop-shortcut.log'
+    if ($CleanMachine) {
+        $null = Assert-PrerequisitePlan -LogName 'upgrade-with-desktop-shortcut.log' -Expected 'DotNet=0 WindowsApp=0 VCRedist=0 Node=0'
+        Write-Output 'PASS: production setup reused all installed prerequisites.'
+    }
     if ($UpgradeSetupPath -and (Get-Item -LiteralPath $installedExe).LastWriteTimeUtc -eq $previousAppWriteTime) {
         throw 'The higher-version installer did not replace the application executable.'
     }

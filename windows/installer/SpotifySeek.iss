@@ -224,6 +224,7 @@ begin
   InstallWindowsAppRuntime := NeedsWindowsAppRuntime;
   InstallVCRedist := NeedsVCRedist;
   InstallNodeRuntime := NeedsNodeRuntime;
+  Log(Format('SpotifySeek prerequisite plan: DotNet=%d WindowsApp=%d VCRedist=%d Node=%d', [Ord(InstallDotNet), Ord(InstallWindowsAppRuntime), Ord(InstallVCRedist), Ord(InstallNodeRuntime)]));
 
   if InstallDotNet or InstallWindowsAppRuntime or InstallVCRedist or InstallNodeRuntime then
   begin
@@ -299,6 +300,7 @@ begin
         Result := Format('SpotifySeek could not start the .NET Desktop Runtime installer (error %d).', [ResultCode]);
       Exit;
     end;
+    Log(Format('SpotifySeek prerequisite installer exit: DotNet=%d', [ResultCode]));
     if (ResultCode <> 0) and (ResultCode <> 1638) and (ResultCode <> 3010) then
     begin
       Result := Format('.NET Desktop Runtime setup failed with exit code %d.', [ResultCode]);
@@ -314,6 +316,7 @@ begin
       Result := 'SpotifySeek could not start the Windows App Runtime installer.';
       Exit;
     end;
+    Log(Format('SpotifySeek prerequisite installer exit: WindowsApp=%d', [ResultCode]));
     if (ResultCode <> 0) and (ResultCode <> 3010) then
     begin
       Result := Format('Windows App Runtime setup failed with exit code %d.', [ResultCode]);
@@ -332,6 +335,7 @@ begin
         Result := Format('SpotifySeek could not start the Microsoft Visual C++ Runtime installer (error %d).', [ResultCode]);
       Exit;
     end;
+    Log(Format('SpotifySeek prerequisite installer exit: VCRedist=%d', [ResultCode]));
     if (ResultCode <> 0) and (ResultCode <> 1638) and (ResultCode <> 3010) then
     begin
       Result := Format('The Microsoft Visual C++ Runtime installer failed with exit code %d.', [ResultCode]);
