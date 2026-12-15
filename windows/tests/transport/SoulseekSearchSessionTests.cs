@@ -669,7 +669,7 @@ public sealed partial class SoulseekSearchSessionTests
     private sealed class SearchFixture : IAsyncDisposable
     {
         private readonly CancellationTokenSource _deadline;
-        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly TcpListener _listener;
         private readonly TimeProvider? _clock;
         private TcpClient? _server;
         private SoulseekSearchSession? _session;
@@ -679,10 +679,12 @@ public sealed partial class SoulseekSearchSessionTests
         public NetworkStream ServerWire => _server!.GetStream();
         public SpotifySeekSearchPacer Pacer { get; }
 
-        public SearchFixture(string? policyPath = null, TimeProvider? clock = null, TimeSpan? timeout = null)
+        public SearchFixture(string? policyPath = null, TimeProvider? clock = null, TimeSpan? timeout = null,
+            IPAddress? address = null)
         {
             _clock = clock;
             _deadline = new(timeout ?? TimeSpan.FromSeconds(10));
+            _listener = new TcpListener(address ?? IPAddress.Loopback, 0);
             Pacer = new SpotifySeekSearchPacer(policyPath, unixMillisecondsNow: clock is null
                 ? null : () => clock.GetUtcNow().ToUnixTimeMilliseconds());
             _listener.Start();
@@ -777,12 +779,16 @@ public sealed partial class SoulseekSearchSessionTests
             return (token, query);
         }
 
-        public async Task<PeerSocket> OpenSocketAsync()
+        public async Task<PeerSocket> AcceptPeerConnectionAsync() =>
+            new(await _listener.AcceptSocketAsync(Deadline));
+
+        public async Task<PeerSocket> OpenSocketAsync(IPEndPoint? endpoint = null)
         {
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             try
             {
-                await socket.ConnectAsync(_advertised!, Deadline);
+                socket.Bind(new IPEndPoint(((IPEndPoint)_listener.LocalEndpoint).Address, 0));
+                await socket.ConnectAsync(endpoint ?? _advertised!, Deadline);
                 return new PeerSocket(socket);
             }
             catch
@@ -792,15 +798,15 @@ public sealed partial class SoulseekSearchSessionTests
             }
         }
 
-        public async Task<PeerSocket> OpenPeerAsync(string type = "P")
+        public async Task<PeerSocket> OpenPeerAsync(string type = "P", IPEndPoint? endpoint = null, string username = Peer)
         {
-            var peer = await OpenSocketAsync();
+            var peer = await OpenSocketAsync(endpoint);
             try
             {
                 await SoulseekTestWire.WriteAsync(peer.Wire, writer =>
                 {
                     writer.Write((byte)1);
-                    SoulseekTestWire.WriteText(writer, Peer);
+                    SoulseekTestWire.WriteText(writer, username);
                     SoulseekTestWire.WriteText(writer, type);
                     writer.Write(0U);
                 }, Deadline);

@@ -13,7 +13,7 @@ internal sealed class SoulseekIncomingConnections : IAsyncDisposable
     private const int MaximumRegisteredRoutes = 65536;
 
     private readonly object _gate = new();
-    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stop = new();
     private readonly Dictionary<Route, Registration> _pending = new();
     private readonly HashSet<Route> _seen = new();
@@ -27,7 +27,7 @@ internal sealed class SoulseekIncomingConnections : IAsyncDisposable
     internal static bool SameAddress(IPAddress first, IPAddress second) => first.MapToIPv6().Equals(second.MapToIPv6());
 
     public SoulseekIncomingConnections(int handshakeSlots = 8, TimeSpan? handshakeTimeout = null,
-        Func<Stream, string, CancellationToken, Task>? receivePeerSearch = null)
+        Func<Stream, string, CancellationToken, Task>? receivePeerSearch = null, IPAddress? loopbackAddress = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(handshakeSlots, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(handshakeSlots, 32);
@@ -36,6 +36,10 @@ internal sealed class SoulseekIncomingConnections : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(handshakeTimeout));
         _receivePeerSearch = receivePeerSearch;
 
+        var address = loopbackAddress ?? IPAddress.Loopback;
+        if (!IPAddress.IsLoopback(address))
+            throw new ArgumentException("The native listener requires a loopback address.", nameof(loopbackAddress));
+        _listener = new TcpListener(address, 0);
         _listener.Start(backlog: handshakeSlots * 2);
         Endpoint = (IPEndPoint)_listener.LocalEndpoint;
         _readers = new Task[handshakeSlots];

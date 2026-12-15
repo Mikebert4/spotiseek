@@ -54,7 +54,8 @@ internal sealed partial class SoulseekSearchSession : ISoulseekSearchClient, ISo
         _pacer = pacer;
         _clock = clock;
         _peerHandshakeTimeout = peerHandshakeTimeout;
-        _incoming = new SoulseekIncomingConnections(handshakeTimeout: peerHandshakeTimeout, receivePeerSearch: ReceivePeerSearchAsync);
+        _incoming = new SoulseekIncomingConnections(handshakeTimeout: peerHandshakeTimeout, receivePeerSearch: ReceivePeerSearchAsync,
+            loopbackAddress: ((IPEndPoint)client.Client.LocalEndPoint!).Address);
         _callbackReaders = Enumerable.Range(0, 4).Select(_ => ReadCallbacksAsync()).ToArray();
         _readingServer = ReadServerAsync();
     }
@@ -80,6 +81,7 @@ internal sealed partial class SoulseekSearchSession : ISoulseekSearchClient, ISo
         {
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             startup.CancelAfter(ServerIoTimeout);
+            client.Client.Bind(new IPEndPoint(server.Address, 0));
             await client.ConnectAsync(server, startup.Token).ConfigureAwait(false);
             var wire = client.GetStream();
             await SoulseekServerProtocol.WriteLoginAsync(wire, user, password, majorVersion, minorVersion, startup.Token)
